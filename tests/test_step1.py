@@ -108,9 +108,19 @@ class TestRobustness(ServerTestCase):
             sock.sendall(b'x' * (100 * 1024))   # 100 KB、沒有換行
         except OSError:
             pass   # 伺服器可能已經先斷線，也算通過
-        reply = MessageReader(sock).read_message()
-        self.assertFalse(reply['ok'])
-        self.assertIn('太長', reply['error'])
+        reader = MessageReader(sock)
+        try:
+            reply = reader.read_message()
+            self.assertFalse(reply['ok'])
+            self.assertIn('太長', reply['error'])
+            # 回完錯誤訊息後，伺服器要把這條連線關掉
+            with self.assertRaises((EOFError, OSError)):
+                reader.read_message()
+        except (ConnectionResetError, ConnectionAbortedError):
+            # Windows 上連線被強制關閉時，可能連錯誤訊息都收不到，一樣算伺服器有擋下來
+            pass
+        # 伺服器本身沒事，新的連線照樣能用
+        self.assertTrue(self.connect().request('MENU')['ok'])
 
     def test_server_survives_client_disconnect(self):
         self.raw_socket().close()
