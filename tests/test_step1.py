@@ -5,57 +5,13 @@
     python -m unittest discover -s tests -v
 """
 
-import contextlib
-import io
-import os
-import shutil
-import socket
-import subprocess
-import sys
-import tempfile
-import threading
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+from helpers import ServerTestCase
 
-import zen_utils  # noqa: E402
-from client_base import ServerConnection, display_width  # noqa: E402
-from protocol import MessageReader, encode_message  # noqa: E402
-from server import OrderServer  # noqa: E402
-
-
-class ServerTestCase(unittest.TestCase):
-    """每個測試都開一台全新的伺服器（用暫存資料夾，不會動到真正的資料）。"""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        shutil.copy(os.path.join(ROOT, 'data', 'menu.json'), self.tmp)
-        self.server = OrderServer(data_dir=self.tmp)
-        with contextlib.redirect_stdout(io.StringIO()):
-            # 埠號 0 = 讓作業系統挑一個沒人用的埠
-            self.listener = zen_utils.create_srv_socket(('127.0.0.1', 0))
-        self.address = self.listener.getsockname()
-        self.thread = threading.Thread(target=self.server.serve_forever,
-                                       args=(self.listener,), daemon=True)
-        self.thread.start()
-
-    def tearDown(self):
-        self.server.stop()
-        self.thread.join(timeout=3)
-        self.listener.close()
-        shutil.rmtree(self.tmp)
-
-    def raw_socket(self):
-        sock = socket.create_connection(self.address, timeout=5)
-        self.addCleanup(sock.close)
-        return sock
-
-    def connect(self):
-        conn = ServerConnection(self.address, timeout=5)
-        self.addCleanup(conn.close)
-        return conn
+from client_base import display_width
+from protocol import MessageReader, encode_message
 
 
 class TestMenu(ServerTestCase):
@@ -72,7 +28,7 @@ class TestMenu(ServerTestCase):
             self.assertTrue(conn.request('MENU')['ok'])
 
     def test_unknown_command(self):
-        reply = self.connect().request('HELLO')
+        reply = self.connect().request('FLY_TO_MOON')
         self.assertFalse(reply['ok'])
         self.assertIn('未知的指令', reply['error'])
 
@@ -134,31 +90,20 @@ class TestRobustness(ServerTestCase):
 
 
 class TestCustomerProgram(ServerTestCase):
-    """實際執行 customer_client.py，模擬使用者輸入 1（看菜單）再輸入 0（離開）。"""
+    """實際執行 customer_client.py，模擬使用者輸入桌號 3、1（看菜單）、0（離開）。"""
 
     def test_customer_sees_menu(self):
-        env = dict(os.environ, PYTHONIOENCODING='utf-8')
-        result = subprocess.run(
-            [sys.executable, os.path.join(ROOT, 'customer_client.py'),
-             '127.0.0.1', '-p', str(self.address[1])],
-            input=b'1\n0\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, timeout=10)
-        output = result.stdout.decode('utf-8')
+        output = self.run_client('customer_client.py', '3\n1\n0\n')
         self.assertIn('已連線到伺服器', output)
         self.assertIn('牛肉麵', output)
         self.assertIn('已離開', output)
 
     def test_customer_without_server(self):
-        env = dict(os.environ, PYTHONIOENCODING='utf-8')
         self.listener.close()   # 伺服器關掉
         self.server.stop()
         self.thread.join(timeout=3)
-        result = subprocess.run(
-            [sys.executable, os.path.join(ROOT, 'customer_client.py'),
-             '127.0.0.1', '-p', str(self.address[1])],
-            input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, timeout=10)
-        self.assertIn('連不上伺服器', result.stdout.decode('utf-8'))
+        output = self.run_client('customer_client.py', '')
+        self.assertIn('連不上伺服器', output)
 
 
 class TestDisplay(unittest.TestCase):

@@ -6,27 +6,141 @@
     python customer_client.py 192.168.x.x        連到其他電腦上的伺服器
     python customer_client.py 127.0.0.1 -p 1060  指定埠號（預設 1060）
 
-目前完成：步驟 1（查看菜單）。
+目前完成：步驟 1（查看菜單）、步驟 2（報桌號、點餐、查訂單）。
+顧客送出的訂單不能取消、也不能刪除。
 """
 
 import zen_utils
-from client_base import ConnectionLost, connect_or_exit, print_table
+from client_base import (ConnectionLost, ask_int, ask_yes_no, connect_or_exit,
+                         print_table)
+from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
+                      STATUS_LABELS, describe_items)
 
 OPTIONS = """
-======== 顧客點餐 ========
+======== 顧客點餐（{table} 號桌）========
   1. 看菜單
+  2. 點餐
+  3. 查我的訂單
   0. 離開
-=========================="""
+======================================"""
 
 
-def show_menu(conn):
+def fetch_menu(conn):
+    """向伺服器要菜單；失敗時印出原因並回傳 None。"""
     reply = conn.request('MENU')
     if not reply.get('ok'):
         print('錯誤：{}'.format(reply.get('error')))
-        return
-    rows = [[item['id'], item['name'], item['price']] for item in reply['menu']]
+        return None
+    return reply['menu']
+
+
+def print_menu(menu):
     print()
-    print_table(['編號', '品名', '價格'], rows)
+    print_table(['編號', '品名', '價格'],
+                [[dish['id'], dish['name'], dish['price']] for dish in menu])
+
+
+def show_menu(conn):
+    menu = fetch_menu(conn)
+    if menu is not None:
+        print_menu(menu)
+
+
+def login(conn):
+    """輸入桌號並向伺服器報到（HELLO），成功後回傳桌號。"""
+    while True:
+        table = ask_int('請輸入桌號（{}–{}）> '.format(MIN_TABLE, MAX_TABLE),
+                        MIN_TABLE, MAX_TABLE)
+        reply = conn.request('HELLO', role='customer', table=table)
+        if reply.get('ok'):
+            return table
+        print('錯誤：{}'.format(reply.get('error')))
+
+
+def choose_dishes(dishes):
+    """讓顧客一道一道加菜，回傳 {菜品編號: 數量}；什麼都沒點就回傳空的。"""
+    cart = {}
+    print('\n請輸入菜品編號和數量，可以一直加；輸入 0 結束。')
+    while True:
+        text = input('菜品編號（0 = 結束）> ').strip()
+        try:
+            dish_id = int(text)
+        except ValueError:
+            print('請輸入數字')
+            continue
+        if dish_id == 0:
+            return cart
+        if dish_id not in dishes:
+            print('菜單上沒有編號 {} 的菜'.format(dish_id))
+            continue
+        if dish_id not in cart and len(cart) >= MAX_ITEMS_PER_ORDER:
+            print('一張訂單最多 {} 道不同的菜'.format(MAX_ITEMS_PER_ORDER))
+            continue
+        name = dishes[dish_id]['name']
+        already = cart.get(dish_id, 0)
+        if already >= MAX_QTY:
+            print('{} 已經點了 {} 份，不能再加'.format(name, already))
+            continue
+        qty = ask_int('數量（{}–{}）> '.format(MIN_QTY, MAX_QTY - already),
+                      MIN_QTY, MAX_QTY - already)
+        cart[dish_id] = already + qty
+        print('已加入：{} x{}（這道菜目前共 {} 份）'.format(name, qty, cart[dish_id]))
+
+
+def place_order(conn):
+    menu = fetch_menu(conn)
+    if menu is None:
+        return
+    print_menu(menu)
+    dishes = {dish['id']: dish for dish in menu}
+
+    cart = choose_dishes(dishes)
+    if not cart:
+        print('沒有點任何東西，已取消這次點餐')
+        return
+
+    rows = []
+    total = 0
+    for dish_id, qty in cart.items():
+        dish = dishes[dish_id]
+        subtotal = dish['price'] * qty
+        total += subtotal
+        rows.append([dish['name'], dish['price'], qty, subtotal])
+    print('\n======== 訂單明細 ========')
+    print_table(['品名', '單價', '數量', '小計'], rows)
+    print('總金額：{} 元'.format(total))
+    print('注意：送出後就不能取消，請確認無誤。')
+    if not ask_yes_no('確定送出？(y/n)> '):
+        print('已放棄這次點餐，沒有送出')
+        return
+
+    items = [{'id': dish_id, 'qty': qty} for dish_id, qty in cart.items()]
+    reply = conn.request('ORDER', items=items)
+    if not reply.get('ok'):
+        print('點餐失敗：{}'.format(reply.get('error')))
+        return
+    order = reply['order']
+    print('點餐成功！訂單編號 #{}，金額 {} 元，狀態：{}'.format(
+        order['id'], order['total'], STATUS_LABELS.get(order['status'], order['status'])))
+
+
+def show_my_orders(conn, table):
+    reply = conn.request('MY_ORDERS')
+    if not reply.get('ok'):
+        print('錯誤：{}'.format(reply.get('error')))
+        return
+    orders = reply['orders']
+    if not orders:
+        print('\n{} 號桌目前沒有訂單'.format(table))
+        return
+    rows = [['#{}'.format(order['id']),
+             order['created_at'][11:16],          # 只顯示「時:分」
+             describe_items(order['items']),
+             order['total'],
+             STATUS_LABELS.get(order['status'], order['status'])]
+            for order in orders]
+    print()
+    print_table(['訂單', '時間', '品項', '金額', '狀態'], rows)
 
 
 def main():
@@ -34,11 +148,16 @@ def main():
     conn = connect_or_exit(address)
     print('已連線到伺服器 {}:{}'.format(*address))
     try:
+        table = login(conn)
         while True:
-            print(OPTIONS)
+            print(OPTIONS.format(table=table))
             choice = input('請選擇> ').strip()
             if choice == '1':
                 show_menu(conn)
+            elif choice == '2':
+                place_order(conn)
+            elif choice == '3':
+                show_my_orders(conn, table)
             elif choice == '0':
                 break
             else:

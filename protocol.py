@@ -14,6 +14,17 @@
    這裡用緩衝區（buffer）暫存，每次只切出一則完整訊息，剩下的留給下一次。
 3. 長度上限：課本沒有上限，對方一直送不帶結尾的資料就會吃光記憶體；
    這裡超過 MAX_MESSAGE_BYTES 就拒絕。
+
+指令一覽（目前已完成的）：
+
+    指令        誰能用        要送的欄位                         成功時回覆的欄位
+    ---------  ------------  ---------------------------------  ----------------
+    MENU       任何人         （無）                              menu
+    HELLO      任何人         role="customer", table=桌號         role, table
+    ORDER      顧客（已 HELLO） items=[{"id": 菜品編號, "qty": 數量}]  order
+    MY_ORDERS  顧客（已 HELLO） （無）                              orders
+
+每條連線要先用 HELLO 報身分，伺服器才會讓它用該角色的指令。
 """
 
 import json
@@ -22,6 +33,26 @@ ENCODING = 'utf-8'
 DELIMITER = b'\n'
 MAX_MESSAGE_BYTES = 64 * 1024   # 一則訊息最多 64 KB
 RECV_SIZE = 4096
+
+# ---------- 伺服器和客戶端共用的規則 ----------
+
+MIN_TABLE, MAX_TABLE = 1, 20      # 桌號範圍
+MIN_QTY, MAX_QTY = 1, 20          # 每道菜的數量範圍
+MAX_ITEMS_PER_ORDER = 20          # 一張訂單最多幾道不同的菜
+
+# 訂單狀態：程式裡用英文代碼，畫面上顯示中文
+PENDING, DONE, PAID, VOID = 'PENDING', 'DONE', 'PAID', 'VOID'
+STATUS_LABELS = {
+    PENDING: '待製作',
+    DONE: '已完成',
+    PAID: '已結帳',
+    VOID: '已作廢',
+}
+
+
+def describe_items(items):
+    """把訂單品項寫成一行文字，例如「牛肉麵 x2、紅茶 x1」。"""
+    return '、'.join('{} x{}'.format(item['name'], item['qty']) for item in items)
 
 
 class ProtocolError(Exception):

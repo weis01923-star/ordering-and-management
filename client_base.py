@@ -45,6 +45,33 @@ def connect_or_exit(address):
         sys.exit(1)
 
 
+# ---------- 讀取使用者輸入 ----------
+
+def ask_int(prompt, minimum, maximum):
+    """一直問到使用者輸入 minimum–maximum 之間的整數為止。"""
+    while True:
+        text = input(prompt).strip()
+        try:
+            value = int(text)
+        except ValueError:
+            print('請輸入數字')
+            continue
+        if minimum <= value <= maximum:
+            return value
+        print('請輸入 {}–{} 之間的數字'.format(minimum, maximum))
+
+
+def ask_yes_no(prompt):
+    """問是或否，輸入 y 回傳 True，n 回傳 False。"""
+    while True:
+        text = input(prompt).strip().lower()
+        if text in ('y', 'yes'):
+            return True
+        if text in ('n', 'no'):
+            return False
+        print('請輸入 y 或 n')
+
+
 # ---------- 畫面顯示 ----------
 
 def display_width(text):
