@@ -109,10 +109,15 @@ class TestOddMessages(ServerTestCase):
         logger = logging.getLogger('server')
         logger.addHandler(handler)
         self.addCleanup(logger.removeHandler, handler)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)                  # 要收到 INFO 等級的「要求 ...」紀錄
+        self.addCleanup(logger.setLevel, old_level)
         sock = self.raw_socket()
         reader = MessageReader(sock)
         fake = encode_message({'cmd': 'X\n2026-12-24 [INFO] 櫃檯 將訂單 #1 結帳'})
         self.assertFalse(self.ask(sock, reader, fake)['ok'])
+        requested = [m for m in records if '要求' in m]
+        self.assertTrue(requested, records)            # 確實有記下這個請求
         self.assertFalse(any('\n' in message for message in records), records)
 
 
@@ -480,6 +485,7 @@ class TestLoginLockPerRole(ServerTestCase):
         start.set()
         for thread in threads:
             thread.join(timeout=5)
+        self.assertEqual(len(replies), 12)                # 12 個都有結果
         plain_wrong = [r for r in replies if r == '密碼錯誤']
         self.assertLessEqual(len(plain_wrong), 2)        # 第 3 次起都是「太多次」
 
@@ -763,6 +769,63 @@ class TestRevenueWithOddData(ServerTestCase):
             self.server.order_data['next_id'] = 2
         reply = self.connect_staff('counter').request('LIST_ORDERS')
         self.assertTrue(reply['ok'], reply)
+
+
+
+# ---------------- 第 7 批：Codex 第二輪的中等與小問題 ----------------
+
+class TestLockErrors(unittest.TestCase):
+
+    def test_missing_folder_is_not_reported_as_another_server(self):
+        missing = os.path.join(tempfile.gettempdir(), 'no-such-folder-ordering-test', 'data')
+        with self.assertRaises(RuntimeError) as caught:
+            lock_data_dir(missing)
+        self.assertIn('無法建立鎖檔', str(caught.exception))
+        self.assertNotIn('另一個伺服器', str(caught.exception))
+
+
+class TestCounterRefresh(unittest.TestCase):
+
+    def test_revenue_change_alone_is_shown(self):
+        """櫃檯開著自動刷新過了午夜：訂單沒變、只有今日營收歸零，也要重新顯示。"""
+        replies = [{'ok': True, 'orders': [], 'paid_total': 120},
+                   {'ok': True, 'orders': [], 'paid_total': 0}]
+        conn = FakeConnection({})
+        conn.request = lambda cmd, **fields: replies.pop(0)
+        screen = counter_client.CounterScreen(conn)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            screen.refresh()
+            screen.refresh()
+        self.assertIn('今日已收 120 元', out.getvalue())
+        self.assertIn('今日已收 0 元', out.getvalue())
+
+
+class TestLoginDeadlineStartsAtAccept(ServerTestCase):
+
+    def test_deadline_counts_from_accept_time(self):
+        """報到期限從「接受連線」那一刻開始算，不是從執行緒開始執行才算。"""
+        self.server.login_timeout = 0.5
+        a, b = socket.socketpair()
+        self.addCleanup(b.close)
+        session = self.server.register(a, ('127.0.0.1', 50000))
+        session['accepted_at'] -= 10                  # 假裝在佇列裡等了 10 秒才輪到它
+        worker = threading.Thread(target=self.server.handle_conversation, args=(a, session))
+        worker.start()
+        b.settimeout(2)
+        self.assertEqual(b.recv(100), b'')            # 馬上被斷線
+        worker.join(timeout=2)
+
+
+class TestWarningCleanup(ServerTestCase):
+
+    def test_old_warning_keys_are_pruned(self):
+        old = time.monotonic() - 3600
+        with self.server.conn_lock:
+            for n in range(1500):
+                self.server.last_warning['reject-10.0.{}.{}'.format(n // 250, n % 250)] = old
+        self.server.warn_once('test', '測試')
+        self.assertLess(len(self.server.last_warning), 10)
 
 
 if __name__ == '__main__':

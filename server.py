@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import os
 import socket
+import sys
 import threading
 import time
 
@@ -338,7 +339,8 @@ class OrderServer:
                 reason = None
                 session = {'id': self.next_conn_id, 'address': address,
                            'role': None, 'table': None,
-                           'since': time.strftime('%H:%M:%S'), 'kicked': False}
+                           'since': time.strftime('%H:%M:%S'), 'kicked': False,
+                           'accepted_at': time.monotonic()}   # 報到期限從這一刻開始算
                 self.next_conn_id += 1
                 self.connections[session['id']] = {'sock': sock, 'session': session}
                 self.ip_counts[ip] += 1
@@ -379,12 +381,17 @@ class OrderServer:
             if now - self.last_warning.get(key, float('-inf')) < 5:
                 return
             self.last_warning[key] = now
+            if len(self.last_warning) > 1000:
+                # 被很多不同 IP 攻擊時這裡會越積越多：清掉一分鐘以前的
+                for old_key, when in list(self.last_warning.items()):
+                    if now - when > 60:
+                        del self.last_warning[old_key]
         log.warning(message, *args)
 
     def handle_conversation(self, sock, session):
         """和一個客戶端一問一答，直到對方離線或被斷線。"""
         reader = MessageReader(sock, message_timeout=self.message_timeout)
-        login_deadline = time.monotonic() + self.login_timeout
+        login_deadline = session['accepted_at'] + self.login_timeout
         limiter = RateLimiter(self.rate_limit, self.rate_limit_strikes, self.strike_window)
         try:
             while True:
@@ -519,8 +526,8 @@ class OrderServer:
         """
         key = (session['address'][0], role)
         label = ROLE_LABELS[role]
-        now = time.monotonic()
         with self.conn_lock:
+            now = time.monotonic()      # 在鎖裡面取時間，等鎖的時間才不會吃掉封鎖期
             self.forget_old_login_failures(now)
             record = self.login_failures.get(key)
             if record is not None and record['locked_until'] > now:
@@ -879,35 +886,43 @@ def setup_logging():
 
 
 def main():
+    """啟動伺服器。正常結束回傳 0，啟動失敗回傳 1（給作業系統的結束碼）。"""
     from server_console import ServerConsole
 
     address = zen_utils.parse_command_line('點餐與管理系統 — 伺服器')
-    switch = setup_logging()
+    # 先鎖資料夾、再開 log 檔：第二個伺服器被拒絕時，不會去動第一個伺服器正在寫的 log
     try:
         data_lock = lock_data_dir(DATA_DIR)   # 同一份資料只能開一個伺服器
     except RuntimeError as e:
-        log.error('%s', e)
-        return
+        print('錯誤：{}'.format(e), file=sys.stderr)
+        return 1
     try:
-        server = OrderServer()
-    except (OSError, ValueError) as e:
-        log.error('讀取資料失敗：%s', e)
-        data_lock.close()
-        return
-    try:
-        listener = create_listener(address)
-    except OSError as e:
-        log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用，或已經有一個伺服器開著）',
-                  address[0], address[1], e)
-        data_lock.close()
-        return
+        switch = setup_logging()
+        try:
+            server = OrderServer()
+        except Exception as e:     # 資料檔格式錯誤（ValueError）、讀不到檔案（OSError）等
+            log.error('讀取資料失敗：%s', e)
+            return 1
+        try:
+            listener = create_listener(address)
+        except OSError as e:
+            log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用，或已經有一個伺服器開著）',
+                      address[0], address[1], e)
+            return 1
+        run_server(server, listener, switch, ServerConsole)
+        return 0
+    finally:
+        data_lock.close()          # 最後才放開資料夾鎖
 
+
+def run_server(server, listener, switch, console_class):
+    """伺服器開著的期間：背景接受連線，前景讀主控台指令；結束時好好關閉。"""
     accept_thread = threading.Thread(target=server.serve_forever, args=(listener,), daemon=True)
     accept_thread.start()
     log.info('伺服器啟動，菜單 %d 項、訂單 %d 筆。輸入 help 看管理指令，輸入 quit 或按 Ctrl+C 關閉。',
              len(server.menu), len(server.order_data['orders']))
     try:
-        if not ServerConsole(server, switch).run():
+        if not console_class(server, switch).run():
             # 沒有鍵盤可以輸入（例如被放在背景執行），伺服器照常服務，直到按 Ctrl+C
             log.info('主控台沒有輸入，伺服器繼續運作；按 Ctrl+C 關閉。')
             while accept_thread.is_alive():
@@ -921,8 +936,7 @@ def main():
         listener.close()
         if not server.shutdown(timeout=5):  # 2. 等正在處理的做完、所有連線結束
             log.warning('有連線沒有在 5 秒內結束，強制關閉')
-        data_lock.close()                  # 3. 最後才放開資料夾鎖
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

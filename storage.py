@@ -2,9 +2,13 @@
 存檔工具：把資料存成 JSON 檔，伺服器重開後還讀得回來。
 """
 
+import errno
 import json
 import os
 import time
+
+# 「已經被別人鎖住」時作業系統會給的錯誤碼（Windows 是 EACCES，Linux/macOS 是 EAGAIN/EWOULDBLOCK）
+LOCK_CONFLICT_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}
 
 
 def load_json(path, default):
@@ -46,10 +50,13 @@ def lock_data_dir(data_dir):
 
     回傳一個檔案物件，伺服器執行期間要一直保留它；程式結束（包含當掉）時
     作業系統會自動解鎖，不會留下「鎖住打不開」的問題。
-    已經有別的伺服器在用時，丟出 RuntimeError。
+    已經有別的伺服器在用、或鎖檔建立不了時，丟出 RuntimeError（訊息會說明是哪一種）。
     """
     path = os.path.join(data_dir, 'server.lock')
-    handle = open(path, 'a+')
+    try:
+        handle = open(path, 'a+')
+    except OSError as e:
+        raise RuntimeError('無法建立鎖檔 {}（{}）：請確認 data 資料夾存在、而且可以寫入'.format(path, e))
     try:
         if os.name == 'nt':
             import msvcrt
@@ -58,7 +65,9 @@ def lock_data_dir(data_dir):
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as e:
         handle.close()
-        raise RuntimeError('另一個伺服器正在使用 {} 這份資料；同一份資料只能開一個伺服器'.format(data_dir))
+        if e.errno in LOCK_CONFLICT_ERRNOS:
+            raise RuntimeError('另一個伺服器正在使用 {} 這份資料；同一份資料只能開一個伺服器'.format(data_dir))
+        raise RuntimeError('無法鎖定 {}（{}）'.format(path, e))
     return handle

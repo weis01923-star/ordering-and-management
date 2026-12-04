@@ -117,7 +117,8 @@ class CounterScreen:
         reply = fetch_orders(self.conn)
         if reply is None:
             return
-        snapshot = [(o['id'], o['status']) for o in reply['orders']]
+        # 今日營收也一起比對：過了午夜歸零時，畫面也要跟著更新
+        snapshot = ([(o['id'], o['status']) for o in reply['orders']], reply['paid_total'])
         if snapshot == self.last_snapshot:
             return
         self.last_snapshot = snapshot

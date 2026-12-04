@@ -46,11 +46,17 @@ class ServerTestCase(unittest.TestCase):
     """
 
     def setUp(self):
+        # 用 addCleanup 登記收尾動作：就算 setUp 做到一半失敗，已經做的也會被收拾。
+        # 收尾的執行順序和登記順序相反：測試裡開的連線 → 關伺服器 → 檢查背景錯誤
+        # → 刪暫存資料夾 → 還原錯誤處理器。
         self.thread_errors = []
         if hasattr(threading, 'excepthook'):        # Python 3.8 以上才有
-            self._old_hook = threading.excepthook
+            old_hook = threading.excepthook
             threading.excepthook = self._record_thread_error
+            self.addCleanup(setattr, threading, 'excepthook', old_hook)
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(self._check_thread_errors)
         copy_fixtures(self.tmp)
         self.server = OrderServer(data_dir=self.tmp)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -61,28 +67,26 @@ class ServerTestCase(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        args=(self.listener, 0.05), daemon=True)
         self.thread.start()
+        self._stopped = False
+        self.addCleanup(self.stop_server)
 
     def _record_thread_error(self, args):
         self.thread_errors.append('{}: {}'.format(args.exc_type.__name__, args.exc_value))
 
-    def tearDown(self):
-        # 順序很重要：先關測試開的客戶端連線 → 停止伺服器 → 等它停好 → 才關 listener、刪資料夾
-        self.doCleanups()
-        self.stop_server()
-        deadline = time.monotonic() + 3
-        while self.server.list_connections() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if hasattr(threading, 'excepthook'):
-            threading.excepthook = self._old_hook
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    def _check_thread_errors(self):
         if self.thread_errors:
             self.fail('背景執行緒發生未處理的錯誤：' + '；'.join(self.thread_errors))
 
     def stop_server(self):
-        """照正確順序關掉測試伺服器（可以重複呼叫）。"""
+        """照正確順序關掉測試伺服器（可以重複呼叫）：停止接受連線 → 關 listener → 等所有連線結束。"""
+        if self._stopped:
+            return
+        self._stopped = True
         self.server.stop()
         self.thread.join(timeout=3)
         self.listener.close()
+        if not self.server.shutdown(timeout=3):
+            self.fail('測試結束時，伺服器還有服務客戶端的執行緒沒有結束')
 
     def raw_socket(self):
         sock = socket.create_connection(self.address, timeout=5)

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 server.log
+server.log.*
 data/orders.json
 data/*.tmp
 data/server.lock

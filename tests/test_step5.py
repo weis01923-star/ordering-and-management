@@ -204,6 +204,8 @@ class TestServerProgram(unittest.TestCase):
         output = result.stdout.decode('utf-8')
         self.assertIn('另一個伺服器正在使用', output)
         self.assertNotIn('伺服器啟動', output)
+        self.assertNotIn('Logging error', output)
+        self.assertEqual(result.returncode, 1)          # 啟動失敗要回報失敗
 
     def test_second_server_on_same_port_is_refused(self):
         import shutil
@@ -213,9 +215,10 @@ class TestServerProgram(unittest.TestCase):
         self.addCleanup(shutil.rmtree, other, True)
         shutil.copytree(self.tmp, os.path.join(other, 'copy'),
                         ignore=shutil.ignore_patterns('server.lock', 'server.log*', '*.tmp'))
-        output = self.run_server_in(os.path.join(other, 'copy'), 'quit\n')
+        output, code = self.run_server_in(os.path.join(other, 'copy'), 'quit\n')
         self.assertIn('無法在', output)
         self.assertNotIn('伺服器啟動', output)
+        self.assertEqual(code, 1)
 
     def run_server_in(self, folder, keyboard_input):
         import subprocess
@@ -225,7 +228,7 @@ class TestServerProgram(unittest.TestCase):
             [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(self.port)],
             input=keyboard_input.encode('utf-8'), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=env, timeout=15)
-        return result.stdout.decode('utf-8')
+        return result.stdout.decode('utf-8'), result.returncode
 
 
 if __name__ == '__main__':
