@@ -15,6 +15,7 @@ import copy
 import hmac
 import json
 import logging
+import logging.handlers
 import os
 import socket
 import threading
@@ -36,15 +37,41 @@ MAX_CONNECTIONS = 100          # 整台伺服器最多同時幾條連線
 MAX_CONNECTIONS_PER_IP = 10    # 同一個 IP 最多同時幾條連線
 LOGIN_TIMEOUT = 15             # 連上後幾秒內沒報到（HELLO）就斷線，避免佔著位子不做事
 MESSAGE_TIMEOUT = 10           # 一則訊息開始傳之後，幾秒內要傳完（防止故意慢慢傳）
-RATE_LIMIT = 20                # 每條連線每秒最多幾個請求
-RATE_LIMIT_STRIKES = 50        # 超速被拒絕累積這麼多次就斷線
-MAX_LOGIN_FAILURES = 5         # 同一個 IP 密碼錯幾次就暫時封鎖
+RATE_LIMIT = 20                # 每條連線每秒最多幾個訊息（格式錯誤的也算）
+RATE_LIMIT_STRIKES = 50        # 最近 STRIKE_WINDOW 秒內超速這麼多次就斷線
+STRIKE_WINDOW = 10             # 超速次數只算最近幾秒內的，偶爾手快不會累積
+SEND_TIMEOUT = 10              # 回覆對方時最多等幾秒（對方一直不收就放棄這條連線）
+MAX_LOGIN_FAILURES = 5         # 同一台電腦、同一個角色，密碼連續錯幾次就封鎖
 LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
+LOG_MAX_BYTES = 1024 * 1024    # server.log 超過 1 MB 就換新檔（保留 3 份舊的）
 
 # 只是查詢、不會改資料的指令；廚師和櫃檯自動刷新時會一直送，不寫進 log 避免洗版
 QUIET_COMMANDS = {'MENU', 'MY_ORDERS', 'LIST_ORDERS'}
 
 log = logging.getLogger('server')
+
+
+class RateLimiter:
+    """每條連線一個：每秒最多 limit 個訊息，超速的會被拒絕；短時間內一直超速就斷線。"""
+
+    def __init__(self, limit, max_strikes, window):
+        self.recent = collections.deque(maxlen=limit)   # 最近幾個訊息的時間
+        self.strikes = collections.deque()              # 最近幾次超速的時間
+        self.max_strikes = max_strikes
+        self.window = window
+
+    def allow(self):
+        now = time.monotonic()
+        if len(self.recent) == self.recent.maxlen and now - self.recent[0] < 1.0:
+            self.strikes.append(now)
+            while self.strikes and now - self.strikes[0] > self.window:
+                self.strikes.popleft()
+            return False
+        self.recent.append(now)
+        return True
+
+    def too_many_strikes(self):
+        return len(self.strikes) >= self.max_strikes
 
 
 class CloseConnection(Exception):
@@ -188,13 +215,15 @@ class OrderServer:
         self.message_timeout = MESSAGE_TIMEOUT
         self.rate_limit = RATE_LIMIT
         self.rate_limit_strikes = RATE_LIMIT_STRIKES
+        self.strike_window = STRIKE_WINDOW
+        self.send_timeout = SEND_TIMEOUT
         self.max_login_failures = MAX_LOGIN_FAILURES
         self.login_lock_seconds = LOGIN_LOCK_SECONDS
 
         self.connections = {}                      # 連線編號 → {'sock', 'session'}
         self.ip_counts = collections.Counter()     # IP → 目前幾條連線
         self.next_conn_id = 1
-        self.login_failures = {}                   # IP → [密碼錯誤的時間, ...]
+        self.login_failures = {}                   # (IP, 角色) → {count, last, locked_until}
         self.last_warning = {}                     # 避免被攻擊時同樣的警告洗版
 
         # 指令名稱 → (處理函式, 可以使用的角色；None 代表誰都能用)
@@ -275,11 +304,20 @@ class OrderServer:
 
     def unregister(self, session):
         ip = session['address'][0]
+        suffix = '-{}'.format(session['id'])
         with self.conn_lock:
             self.connections.pop(session['id'], None)
             self.ip_counts[ip] -= 1
             if self.ip_counts[ip] <= 0:
                 del self.ip_counts[ip]
+            # 這條連線專屬的「避免洗版」紀錄也一起清掉，跑久了才不會越積越多
+            for key in [k for k in self.last_warning if k.endswith(suffix)]:
+                del self.last_warning[key]
+
+    def send(self, sock, message):
+        """回覆對方。對方一直不收、送不出去時，最多等 send_timeout 秒就放棄（斷線）。"""
+        sock.settimeout(self.send_timeout)
+        send_message(sock, message)
 
     def warn_once(self, key, message, *args):
         """同一種警告 5 秒內只記一次，避免被攻擊時 log 檔被灌爆。"""
@@ -294,49 +332,49 @@ class OrderServer:
         """和一個客戶端一問一答，直到對方離線或被斷線。"""
         reader = MessageReader(sock, message_timeout=self.message_timeout)
         login_deadline = time.monotonic() + self.login_timeout
-        recent = collections.deque(maxlen=self.rate_limit)   # 最近幾次請求的時間
-        strikes = 0
+        limiter = RateLimiter(self.rate_limit, self.rate_limit_strikes, self.strike_window)
         try:
             while True:
                 # 還沒報到的連線有絕對期限；報到之後可以一直連著
                 reader.deadline = login_deadline if session['role'] is None else None
 
+                request, problem = None, None
                 try:
                     request = reader.read_message()
                 except MessageTooLong as e:
                     raise CloseConnection(error_reply('訊息太長，連線已關閉（{}）'.format(e)))
                 except ProtocolError as e:
-                    self.warn_once('bad-{}'.format(session['id']),
-                                   '%s 送來格式錯誤的訊息', who(session))
-                    send_message(sock, error_reply(str(e)))
-                    continue
+                    problem = str(e)
 
                 # 報到期限是硬性的：就算訊息剛好在期限後才收完，也不處理
                 if session['role'] is None and time.monotonic() > login_deadline:
                     raise ReadTimeout('超過報到期限')
 
-                # 每秒請求上限：最近 rate_limit 個請求如果都在 1 秒內，就拒絕這一個
-                now = time.monotonic()
-                if len(recent) == recent.maxlen and now - recent[0] < 1.0:
-                    strikes += 1
+                # 每秒請求上限：每個收到的訊息都算（格式錯誤的也算，不然可以用它繞過）
+                if not limiter.allow():
                     self.warn_once('rate-{}'.format(session['id']),
                                    '%s 請求太頻繁（每秒超過 %d 個），已拒絕',
                                    who(session), self.rate_limit)
-                    if strikes >= self.rate_limit_strikes:
+                    if limiter.too_many_strikes():
                         raise CloseConnection(error_reply('請求太頻繁，連線已關閉'))
-                    send_message(sock, error_reply('請求太頻繁，請稍後再試'))
+                    self.send(sock, error_reply('請求太頻繁，請稍後再試'))
                     continue
-                recent.append(now)
+
+                if problem is not None:
+                    self.warn_once('bad-{}'.format(session['id']),
+                                   '%s 送來格式錯誤的訊息', who(session))
+                    self.send(sock, error_reply(problem))
+                    continue
 
                 cmd = request.get('cmd')
                 if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
                     log.info('%s 要求 %s', who(session), safe_text(cmd))
-                send_message(sock, self.dispatch(request, session))
+                self.send(sock, self.dispatch(request, session))
 
         except CloseConnection as e:
             log.warning('%s 被強制斷線：%s', who(session), e)
             try:
-                send_message(sock, e.reply)
+                self.send(sock, e.reply)
             except OSError:
                 pass
         except ReadTimeout as e:
@@ -399,47 +437,56 @@ class OrderServer:
                 return error_reply('桌號必須是 {}–{} 的整數'.format(MIN_TABLE, MAX_TABLE))
             session['role'], session['table'] = CUSTOMER, table
         elif role in (CHEF, COUNTER):
-            ip = session['address'][0]
-            self.check_login_lock(ip)
-            password = request.get('password')
-            correct = self.accounts[role]
-            if not (isinstance(password, str)
-                    and hmac.compare_digest(password.encode('utf-8'), correct.encode('utf-8'))):
-                locked = self.record_login_failure(ip)
-                log.warning('%s 以%s身分登入失敗（密碼錯誤）', who(session), ROLE_LABELS[role])
-                if locked:
-                    raise CloseConnection(error_reply(
-                        '密碼錯誤太多次，請 {} 秒後再試'.format(self.login_lock_seconds)))
+            if not self.check_password(session, role, request.get('password')):
                 return error_reply('密碼錯誤')
-            with self.conn_lock:
-                self.login_failures.pop(ip, None)
             session['role'], session['table'] = role, None
         else:
             return error_reply('不支援的角色：{}'.format(role))
         log.info('%s 報到', who(session))
         return {'ok': True, 'role': role, 'table': session['table']}
 
-    def check_login_lock(self, ip):
-        """這個 IP 最近密碼錯太多次就拒絕登入。"""
+    def check_password(self, session, role, password):
+        """檢查廚師／櫃檯的密碼，並處理「連續錯太多次就封鎖」。
+
+        - 以「同一台電腦＋同一個角色」為單位：櫃檯打錯，不會連廚師一起鎖住
+        - 連續錯 max_login_failures 次，從最後一次算起完整封鎖 login_lock_seconds 秒
+        - 檢查和記錄在同一把鎖裡完成：同時開很多條連線猜密碼，也不會多猜幾次
+        密碼正確回傳 True、錯誤回傳 False；被封鎖時丟出 CloseConnection。
+        """
+        key = (session['address'][0], role)
+        label = ROLE_LABELS[role]
         now = time.monotonic()
         with self.conn_lock:
-            recent = [t for t in self.login_failures.get(ip, [])
-                      if now - t < self.login_lock_seconds]
-            if recent:
-                self.login_failures[ip] = recent
-            else:
-                self.login_failures.pop(ip, None)
-            locked = len(recent) >= self.max_login_failures
+            self.forget_old_login_failures(now)
+            record = self.login_failures.get(key)
+            if record is not None and record['locked_until'] > now:
+                seconds = int(record['locked_until'] - now) + 1
+                raise CloseConnection(error_reply(
+                    '{}密碼錯誤太多次，請 {} 秒後再試'.format(label, seconds)))
+            correct = self.accounts[role]
+            if isinstance(password, str) and hmac.compare_digest(
+                    password.encode('utf-8'), correct.encode('utf-8')):
+                self.login_failures.pop(key, None)
+                return True
+            if record is None:
+                record = self.login_failures[key] = {'count': 0, 'last': now, 'locked_until': 0}
+            record['count'] += 1
+            record['last'] = now
+            locked = record['count'] >= self.max_login_failures
+            if locked:
+                record['count'] = 0
+                record['locked_until'] = now + self.login_lock_seconds
+        log.warning('%s 以%s身分登入失敗（密碼錯誤）', who(session), label)
         if locked:
             raise CloseConnection(error_reply(
-                '密碼錯誤太多次，請 {} 秒後再試'.format(self.login_lock_seconds)))
+                '{}密碼錯誤太多次，請 {} 秒後再試'.format(label, round(self.login_lock_seconds))))
+        return False
 
-    def record_login_failure(self, ip):
-        """記一次密碼錯誤；回傳是否已達封鎖次數。"""
-        with self.conn_lock:
-            failures = self.login_failures.setdefault(ip, [])
-            failures.append(time.monotonic())
-            return len(failures) >= self.max_login_failures
+    def forget_old_login_failures(self, now):
+        """清掉已經過期的密碼錯誤紀錄（呼叫的人要先拿到 self.conn_lock）。"""
+        for key, record in list(self.login_failures.items()):
+            if record['locked_until'] <= now and now - record['last'] > self.login_lock_seconds:
+                del self.login_failures[key]
 
     def cmd_order(self, request, session):
         """ORDER：顧客點餐。價格以伺服器當下的菜單為準，並記在訂單裡。"""
@@ -760,7 +807,8 @@ def setup_logging():
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s [%(levelname)s] %(message)s',
-        handlers=[screen, logging.FileHandler(LOG_FILE, encoding='utf-8')],
+        handlers=[screen, logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=3, encoding='utf-8')],
     )
     return switch
 

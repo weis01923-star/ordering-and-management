@@ -436,5 +436,126 @@ class TestCtrlC(ServerTestCase):
         self.assertEqual(conn.request('MY_ORDERS'), {'ok': True, 'orders': []})
 
 
+
+# ---------------- 第 3 批：防護補強 ----------------
+
+class TestLoginLockPerRole(ServerTestCase):
+
+    def test_counter_mistakes_do_not_lock_chef(self):
+        """展示時三個角色都在同一台電腦：櫃檯打錯密碼，不能連廚師一起鎖住。"""
+        self.server.max_login_failures = 2
+        for _ in range(2):
+            self.connect().request('HELLO', role='counter', password='x')
+        reply = self.connect().request('HELLO', role='counter', password='counter123')
+        self.assertIn('太多次', reply['error'])
+        self.connect_staff('chef')
+
+    def test_lock_lasts_the_full_time(self):
+        self.server.max_login_failures = 2
+        self.server.login_lock_seconds = 0.6
+        self.connect().request('HELLO', role='chef', password='x')
+        time.sleep(0.4)
+        self.connect().request('HELLO', role='chef', password='x')     # 第 2 次：開始封鎖 0.6 秒
+        time.sleep(0.35)                                                # 距離第 1 次已超過 0.6 秒
+        reply = self.connect().request('HELLO', role='chef', password='chef123')
+        self.assertIn('太多次', reply['error'])                          # 但封鎖還沒結束
+
+    def test_parallel_guessing_gets_no_extra_tries(self):
+        self.server.max_login_failures = 3
+        self.server.max_connections_per_ip = 50
+        replies = []
+        conns = [self.connect() for _ in range(12)]
+        start = threading.Event()
+
+        def guess(conn):
+            start.wait()
+            try:
+                replies.append(conn.request('HELLO', role='chef', password='guess')['error'])
+            except ConnectionLost:
+                replies.append('斷線')
+
+        threads = [threading.Thread(target=guess, args=(c,)) for c in conns]
+        for thread in threads:
+            thread.start()
+        start.set()
+        for thread in threads:
+            thread.join(timeout=5)
+        plain_wrong = [r for r in replies if r == '密碼錯誤']
+        self.assertLessEqual(len(plain_wrong), 2)        # 第 3 次起都是「太多次」
+
+
+class TestRateLimitHardening(ServerTestCase):
+
+    def test_malformed_messages_are_rate_limited(self):
+        self.server.rate_limit = 5
+        self.server.rate_limit_strikes = 10
+        sock = self.raw_socket()
+        reader = MessageReader(sock)
+        replies = []
+        try:
+            for _ in range(60):
+                sock.sendall(b'not json\n')
+                replies.append(reader.read_message()['error'])
+        except (EOFError, OSError):
+            pass
+        self.assertIn('請求太頻繁，請稍後再試', replies)
+        self.assertLess(len(replies), 60)          # 最後被斷線
+
+    def test_occasional_bursts_do_not_add_up(self):
+        self.server.rate_limit = 2
+        self.server.rate_limit_strikes = 3
+        self.server.strike_window = 0.3
+        conn = self.connect_customer(1)
+        time.sleep(1.1)        # 報到（HELLO）本身也算一次，先等它過了 1 秒
+
+        def burst():
+            return [conn.request('MENU')['ok'] for _ in range(4)]   # 2 個成功、2 個超速
+
+        burst()
+        time.sleep(1.1)        # 隔一段時間再手快一次，之前的超速次數已經不算
+        burst()
+        time.sleep(1.1)
+        self.assertTrue(conn.request('MENU')['ok'])   # 沒有被斷線
+
+
+class TestSendTimeout(ServerTestCase):
+
+    def test_client_that_never_reads_is_dropped(self):
+        """對方一直送請求、卻從來不收回覆：伺服器送不出去時不能永遠卡住，要放棄這條連線。"""
+        self.server.send_timeout = 0.5
+        self.server.rate_limit = 100000
+        with self.server.lock:
+            for n in range(1, 401):
+                self.server.order_data['orders'].append({
+                    'id': n, 'table': 1, 'status': 'PENDING', 'total': 120,
+                    'created_at': '2026-12-04 10:00:00',
+                    'items': [{'id': 1, 'name': '牛肉麵', 'price': 120, 'qty': 1, 'subtotal': 120}]})
+            self.server.order_data['next_id'] = 401
+        sock = self.raw_socket()
+        reader = MessageReader(sock, max_bytes=10 ** 8)
+        sock.sendall(encode_message({'cmd': 'HELLO', 'role': 'chef', 'password': 'chef123'}))
+        reader.read_message()
+        sock.settimeout(0.5)
+        try:
+            for _ in range(500):              # 每個回覆約 70 KB，從來不讀
+                sock.sendall(encode_message({'cmd': 'LIST_ORDERS'}))
+        except OSError:
+            pass
+        self.wait_until(lambda: self.server.list_connections() == [], timeout=10)
+
+
+class TestHousekeeping(ServerTestCase):
+
+    def test_warning_records_are_removed_when_connection_ends(self):
+        sock = self.raw_socket()
+        reader = MessageReader(sock)
+        sock.sendall(b'not json\n')
+        reader.read_message()
+        conn_id = self.server.list_connections()[0]['id']
+        sock.close()
+        self.wait_until(lambda: self.server.list_connections() == [])
+        self.assertFalse([k for k in self.server.last_warning if k.endswith('-{}'.format(conn_id))])
+
+
 if __name__ == '__main__':
     unittest.main()
