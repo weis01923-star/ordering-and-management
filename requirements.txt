@@ -1,0 +1,4 @@
+# 本專題只使用 Python 標準函式庫（Python 3.7 以上），執行時不需要另外安裝套件。
+#
+# 只有要重新產生 Word 檔（python tools/build_docx.py）時才需要：
+#   pip install python-docx
