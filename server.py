@@ -144,23 +144,12 @@ def load_orders(path):
         raise bad('最外層要有 next_id（數字）和 orders（清單）')
     ids = set()
     for number, order in enumerate(data['orders'], 1):
-        where = '第 {} 筆訂單'.format(number)
         if not isinstance(order, dict) or not is_int(order.get('id')):
-            raise bad(where + '沒有正確的 id')
+            raise bad('第 {} 筆訂單沒有正確的 id'.format(number))
+        check_order_record(order, bad)
         if order['id'] in ids:
             raise bad('訂單編號 #{} 重複'.format(order['id']))
         ids.add(order['id'])
-        if not is_int(order.get('table')) or not is_int(order.get('total')):
-            raise bad(where + '的 table 或 total 不是數字')
-        if order.get('status') not in STATUS_LABELS:
-            raise bad(where + '的狀態「{}」不認得'.format(order.get('status')))
-        if not isinstance(order.get('created_at'), str):
-            raise bad(where + '缺少 created_at')
-        items = order.get('items')
-        if not isinstance(items, list) or not items or not all(
-                isinstance(item, dict) and isinstance(item.get('name'), str)
-                and is_int(item.get('price')) and is_int(item.get('qty')) for item in items):
-            raise bad(where + '的品項格式錯誤')
     if ids and data['next_id'] <= max(ids):
         raise bad('next_id（{}）必須大於目前最大的訂單編號 #{}'.format(data['next_id'], max(ids)))
 
@@ -174,6 +163,45 @@ def load_orders(path):
         if not (isinstance(hidden[role], list) and all(is_int(i) for i in hidden[role])):
             raise bad('hidden 裡 {} 的內容必須是訂單編號的清單'.format(role))
     return data
+
+
+# 各狀態一定要有的時間欄位（伺服器每次改狀態都會寫上）
+REQUIRED_TIMES = {PENDING: ('created_at',),
+                  DONE: ('created_at', 'done_at'),
+                  PAID: ('created_at', 'done_at', 'paid_at'),
+                  VOID: ('created_at', 'voided_at')}
+
+
+def check_order_record(order, bad):
+    """檢查一筆訂單的每個欄位：型別、範圍、金額加總、時間欄位。有錯就丟出 bad(...)。"""
+    where = '訂單 #{}'.format(order['id'])
+    status = order.get('status')
+    if not isinstance(status, str) or status not in STATUS_LABELS:
+        raise bad('{} 的狀態「{}」不認得'.format(where, safe_text(status)))
+    table = order.get('table')
+    if not is_int(table) or not MIN_TABLE <= table <= MAX_TABLE:
+        raise bad('{} 的桌號必須是 {}–{}'.format(where, MIN_TABLE, MAX_TABLE))
+    items = order.get('items')
+    if not isinstance(items, list) or not items:
+        raise bad('{} 沒有品項'.format(where))
+    total = 0
+    for item in items:
+        if not (isinstance(item, dict) and isinstance(item.get('name'), str)
+                and is_int(item.get('price')) and item['price'] >= 0
+                and is_int(item.get('qty')) and MIN_QTY <= item['qty'] <= MAX_QTY):
+            raise bad('{} 的品項格式錯誤（品名、價格、數量）'.format(where))
+        subtotal = item['price'] * item['qty']
+        if 'subtotal' in item and item['subtotal'] != subtotal:
+            raise bad('{} 的「{}」小計應該是 {}'.format(where, item['name'], subtotal))
+        total += subtotal
+    if order.get('total') != total:
+        raise bad('{} 的總額是 {}，但品項加起來是 {}'.format(where, safe_text(order.get('total')), total))
+    for field in REQUIRED_TIMES[status]:
+        if not isinstance(order.get(field), str):
+            raise bad('{} 是「{}」，缺少 {}'.format(where, STATUS_LABELS[status], field))
+    for field in ('done_at', 'paid_at', 'voided_at'):
+        if field in order and not isinstance(order[field], str):
+            raise bad('{} 的 {} 格式錯誤'.format(where, field))
 
 
 def load_accounts(path):
@@ -221,6 +249,7 @@ class OrderServer:
         self.login_lock_seconds = LOGIN_LOCK_SECONDS
 
         self.connections = {}                      # 連線編號 → {'sock', 'session'}
+        self.workers = set()                       # 正在服務客戶端的執行緒（關閉時要等它們結束）
         self.ip_counts = collections.Counter()     # IP → 目前幾條連線
         self.next_conn_id = 1
         self.login_failures = {}                   # (IP, 角色) → {count, last, locked_until}
@@ -268,10 +297,34 @@ class OrderServer:
             if session is not None:
                 thread = threading.Thread(target=self.handle_conversation,
                                           args=(sock, session), daemon=True)
+                with self.conn_lock:
+                    self.workers.add(thread)
                 thread.start()
 
     def stop(self):
+        """不再接受新連線，也不再處理新的請求（正在處理的會做完）。"""
         self.stopping.set()
+
+    def shutdown(self, timeout=5):
+        """好好地關閉伺服器：停止接新請求 → 叫醒閒置的連線 → 等正在處理的做完。
+
+        所有服務客戶端的執行緒都結束了回傳 True；超過 timeout 秒還有沒結束的回傳 False。
+        呼叫的人要等這一步完成，才可以放開資料夾鎖，避免關到一半還有人寫入訂單檔。
+        """
+        self.stop()
+        with self.conn_lock:
+            entries = list(self.connections.values())
+            workers = list(self.workers)
+        for entry in entries:
+            entry['session']['closing'] = True
+            try:
+                entry['sock'].shutdown(socket.SHUT_RDWR)   # 讓等著收資料的 recv() 馬上結束
+            except OSError:
+                pass
+        deadline = time.monotonic() + timeout
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+        return not any(worker.is_alive() for worker in workers)
 
     def register(self, sock, address):
         """登記新連線。超過連線上限就回覆原因並關掉，回傳 None。"""
@@ -366,6 +419,11 @@ class OrderServer:
                     self.send(sock, error_reply(problem))
                     continue
 
+                # 伺服器正在關閉：不再處理新的請求，告訴對方後結束這條連線
+                if self.stopping.is_set():
+                    self.send(sock, error_reply('伺服器正在關閉，這次的操作沒有執行'))
+                    break
+
                 cmd = request.get('cmd')
                 if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
                     log.info('%s 要求 %s', who(session), safe_text(cmd))
@@ -384,12 +442,16 @@ class OrderServer:
             else:
                 log.warning('%s 已斷線：%s', who(session), e)
         except EOFError:
-            if session['kicked']:
+            if session.get('closing'):
+                log.info('伺服器關閉，已中斷：%s', who(session))
+            elif session['kicked']:
                 log.info('已被伺服器踢出：%s', who(session))
             else:
                 log.info('已離線：%s', who(session))
         except OSError as e:
-            if session['kicked']:
+            if session.get('closing'):
+                log.info('伺服器關閉，已中斷：%s', who(session))
+            elif session['kicked']:
                 log.info('已被伺服器踢出：%s', who(session))
             else:
                 log.warning('%s 連線異常：%s', who(session), e)
@@ -399,6 +461,8 @@ class OrderServer:
         finally:
             sock.close()
             self.unregister(session)
+            with self.conn_lock:
+                self.workers.discard(threading.current_thread())
 
     def dispatch(self, request, session):
         """依照 cmd 找到對應的處理函式，並檢查身分。"""
@@ -568,7 +632,8 @@ class OrderServer:
                 today = time.strftime('%Y-%m-%d')
                 reply['paid_total'] = sum(
                     order['total'] for order in self.order_data['orders']
-                    if order['status'] == PAID and order.get('paid_at', '').startswith(today))
+                    if order['status'] == PAID and isinstance(order.get('paid_at'), str)
+                    and order['paid_at'].startswith(today))
         return reply
 
     def cmd_mark_done(self, request, session):
@@ -851,12 +916,12 @@ def main():
     except KeyboardInterrupt:
         log.info('伺服器關閉（Ctrl+C）')
     finally:
-        server.stop()
+        server.stop()                      # 1. 不再接受新連線、新請求
         accept_thread.join(timeout=2)
         listener.close()
-        with server.lock:    # 等正在存檔的動作做完再結束
-            pass
-        data_lock.close()
+        if not server.shutdown(timeout=5):  # 2. 等正在處理的做完、所有連線結束
+            log.warning('有連線沒有在 5 秒內結束，強制關閉')
+        data_lock.close()                  # 3. 最後才放開資料夾鎖
 
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@
 
 import zen_utils
 from client_base import (ConnectionLost, ask_int, ask_yes_no, connect_or_exit,
-                         print_table)
+                         print_table, remind_ctrl_c)
 from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
                       STATUS_LABELS, describe_items)
 
@@ -195,6 +195,7 @@ def main():
                     break
                 else:
                     print('沒有這個選項，請重新輸入')
+                remind_ctrl_c(conn)
             except KeyboardInterrupt:
                 # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
                 print('\n（已取消。要離開請選 0）')

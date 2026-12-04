@@ -13,7 +13,7 @@ import time
 
 import zen_utils
 from client_base import (ConnectionLost, ask_order_id, ask_yes_no, connect_or_exit,
-                         fetch_orders, print_orders, staff_login, watch)
+                         fetch_orders, print_orders, remind_ctrl_c, staff_login, watch)
 from protocol import COUNTER, DONE, PENDING, describe_items
 
 OPTIONS = """
@@ -146,6 +146,7 @@ class CounterScreen:
                     return
                 else:
                     print('沒有這個選項，請重新輸入')
+                remind_ctrl_c(self.conn)
             except KeyboardInterrupt:
                 # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
                 print('\n（已取消。要離開請選 0）')

@@ -24,29 +24,35 @@ class ConnectionLost(Exception):
     """和伺服器的連線中斷了。"""
 
 
+# 只是查詢、不會改資料的指令：途中按 Ctrl+C 可以直接取消
+READ_ONLY_COMMANDS = {'MENU', 'MY_ORDERS', 'LIST_ORDERS', 'HELLO'}
+
+
+class CtrlCState:
+    pressed = False
+    previous = None
+
+
 @contextlib.contextmanager
-def defer_ctrl_c():
-    """一問一答進行到一半時按 Ctrl+C：先記下來，等這次的回覆收完再處理。
+def capture_ctrl_c():
+    """一問一答進行中按 Ctrl+C：先記下來，不要立刻中斷。
 
     如果在「送出問題、還沒收到答案」的瞬間直接中斷，伺服器的答案會留在連線裡，
-    下一次提問就會收到上一題的答案（問答錯位）。
+    下一次提問就會收到上一題的答案（問答錯位）。收完答案之後怎麼處理，由 request() 決定。
     """
+    state = CtrlCState()
     if threading.current_thread() is not threading.main_thread():
-        yield
+        yield state
         return
-    pressed = []
-    previous = signal.signal(signal.SIGINT, lambda signum, frame: pressed.append(True))
+
+    def remember(signum, frame):
+        state.pressed = True
+
+    state.previous = signal.signal(signal.SIGINT, remember)
     try:
-        yield
-    except BaseException:
-        signal.signal(signal.SIGINT, previous)
-        raise
-    signal.signal(signal.SIGINT, previous)
-    if pressed:
-        if callable(previous) and previous is not signal.default_int_handler:
-            previous(signal.SIGINT, None)      # 例如自動刷新模式自己的處理方式
-        elif previous != signal.SIG_IGN:
-            raise KeyboardInterrupt
+        yield state
+    finally:
+        signal.signal(signal.SIGINT, state.previous)
 
 
 class ServerConnection:
@@ -56,6 +62,8 @@ class ServerConnection:
         # timeout：伺服器超過 10 秒沒回應就當作連線有問題
         self.address = address
         self.timeout = timeout
+        # 修改類操作途中按了 Ctrl+C、但伺服器已經做完：先讓畫面顯示結果，回到選單時再提醒
+        self.ctrl_c_pending = False
         self.open()
 
     def open(self):
@@ -66,8 +74,24 @@ class ServerConnection:
         """送出一個指令，等伺服器回覆，回傳回覆的 dict。"""
         message = {'cmd': cmd}
         message.update(fields)
-        with defer_ctrl_c():
-            return self._exchange(message)
+        with capture_ctrl_c() as ctrl_c:
+            reply = self._exchange(message)
+        if ctrl_c.pressed:
+            self.handle_ctrl_c(cmd, reply, ctrl_c.previous)
+        return reply
+
+    def handle_ctrl_c(self, cmd, reply, previous):
+        """問答途中按了 Ctrl+C，答案收完之後決定怎麼處理。"""
+        if callable(previous) and previous is not signal.default_int_handler:
+            previous(signal.SIGINT, None)      # 例如自動刷新模式：只是設定「該停了」
+        elif previous == signal.SIG_IGN:
+            pass
+        elif cmd in READ_ONLY_COMMANDS or not reply.get('ok'):
+            raise KeyboardInterrupt            # 沒有改到任何資料：直接取消
+        else:
+            # 伺服器已經改了資料（例如訂單成立、已結帳）：不能說「已取消」，
+            # 讓畫面照常顯示結果，回到選單時再提醒
+            self.ctrl_c_pending = True
 
     def _exchange(self, message):
         try:
@@ -96,6 +120,13 @@ class ServerConnection:
 
     def close(self):
         self.sock.close()
+
+
+def remind_ctrl_c(conn):
+    """回到選單時，如果剛才的操作途中有按 Ctrl+C，告訴使用者操作其實已經完成。"""
+    if conn.ctrl_c_pending:
+        conn.ctrl_c_pending = False
+        print('（收到 Ctrl+C：剛才的操作已經完成，結果如上，已回到選單）')
 
 
 def connect_or_exit(address):

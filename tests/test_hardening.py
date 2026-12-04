@@ -629,5 +629,141 @@ class TestSaveFailures(ServerTestCase):
         self.assertEqual(self.server.add_dish('滷肉飯', 35)['id'], 6)    # 編號沒有被浪費掉
 
 
+
+# ---------------- 第 6 批：Codex 第二輪找到的嚴重問題 ----------------
+
+def slow_down(server, cmd, seconds):
+    """讓伺服器處理某個指令時故意慢一點，方便在「處理到一半」時做事。"""
+    handler, roles = server.handlers[cmd]
+
+    def slow(request, session):
+        time.sleep(seconds)
+        return handler(request, session)
+    server.handlers[cmd] = (slow, roles)
+
+
+def press_ctrl_c_later(seconds):
+    """seconds 秒後對主執行緒按 Ctrl+C。"""
+    main_id = threading.main_thread().ident
+    threading.Timer(seconds, signal.pthread_kill, args=(main_id, signal.SIGINT)).start()
+
+
+@unittest.skipIf(os.name == 'nt', '用訊號模擬 Ctrl+C 只在 Linux／macOS 上測')
+class TestCtrlCKeepsResults(ServerTestCase):
+    """送單、結帳途中按 Ctrl+C：如果伺服器已經做了，畫面一定要顯示結果，不能說「已取消」。"""
+
+    def run_without_interrupt(self, action):
+        """執行 action；如果 Ctrl+C 變成中斷跑出來，判定這個測試失敗（而不是讓整個測試停掉）。"""
+        try:
+            return action()
+        except KeyboardInterrupt:
+            self.fail('操作已經完成，Ctrl+C 卻變成「中斷」，結果沒有顯示給使用者')
+
+    def test_order_finished_during_ctrl_c_is_shown(self):
+        conn = self.connect_customer(3)
+        slow_down(self.server, 'ORDER', 0.5)
+        out = io.StringIO()
+        press_ctrl_c_later(0.25)
+        with keyboard('1', '1', '0', 'y'), contextlib.redirect_stdout(out):
+            self.run_without_interrupt(lambda: customer_client.place_order(conn))
+        text = out.getvalue()
+        self.assertIn('點餐成功！訂單編號 #1', text)
+        self.assertNotIn('已取消', text)
+        self.assertTrue(conn.ctrl_c_pending)
+        self.assertEqual(len(self.server.orders_snapshot()['orders']), 1)
+
+    def test_pay_finished_during_ctrl_c_is_shown(self):
+        order_id = self.place_order()
+        self.connect_staff('chef').request('MARK_DONE', id=order_id)
+        counter = self.connect_staff('counter')
+        slow_down(self.server, 'PAY', 0.5)
+        press_ctrl_c_later(0.25)
+        reply = self.run_without_interrupt(lambda: counter.request('PAY', id=order_id))
+        self.assertTrue(reply['ok'])
+        self.assertTrue(counter.ctrl_c_pending)
+
+    def test_rejected_change_during_ctrl_c_is_cancelled(self):
+        order_id = self.place_order()                    # 還沒做好，結帳會被拒絕
+        counter = self.connect_staff('counter')
+        slow_down(self.server, 'PAY', 0.5)
+        press_ctrl_c_later(0.25)
+        with self.assertRaises(KeyboardInterrupt):
+            counter.request('PAY', id=order_id)
+        self.assertTrue(counter.request('LIST_ORDERS')['ok'])      # 之後問答仍然對得上
+
+
+class TestGracefulShutdown(ServerTestCase):
+    """關閉伺服器：不再接新的請求、正在做的做完、所有連線結束後才算關好。"""
+
+    def test_request_after_stop_is_refused(self):
+        conn = self.connect_customer(3)
+        self.server.stop()
+        reply = conn.request('ORDER', items=[{'id': 1, 'qty': 1}])
+        self.assertFalse(reply['ok'])
+        self.assertIn('正在關閉', reply['error'])
+        self.assertEqual(self.server.orders_snapshot()['orders'], [])
+
+    def test_shutdown_waits_for_order_in_progress(self):
+        conn = self.connect_customer(3)
+        slow_down(self.server, 'ORDER', 0.5)
+        results = []
+
+        def order():
+            try:
+                results.append(conn.request('ORDER', items=[{'id': 1, 'qty': 1}]))
+            except ConnectionLost as e:
+                results.append(e)
+
+        worker = threading.Thread(target=order)
+        worker.start()
+        time.sleep(0.15)                                  # 訂單處理到一半
+        self.assertTrue(self.server.shutdown(timeout=3))  # 等它做完才回來
+        worker.join(timeout=3)
+        with open(os.path.join(self.tmp, 'orders.json'), encoding='utf-8') as f:
+            self.assertEqual(len(json.load(f)['orders']), 1)   # 有存進檔案
+
+    def test_shutdown_closes_idle_connections(self):
+        conn = self.connect_customer(3)
+        self.assertTrue(self.server.shutdown(timeout=3))
+        self.assertEqual(self.server.list_connections(), [])
+        with self.assertRaises(ConnectionLost):
+            conn.request('MENU')
+
+
+class TestOrdersFileDeepCheck(TestOrdersFileCheck):
+    """訂單檔被手動改壞：金額、型別、時間欄位都要檢查，不能帶著錯的資料啟動。"""
+
+    def test_total_does_not_match_items(self):
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, total=999)]}, '總額')
+
+    def test_status_with_wrong_type(self):
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, status=['PAID'])]}, '狀態')
+
+    def test_paid_without_paid_time(self):
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, status='PAID', done_at='x',
+                                                                   paid_at=None)]}, 'paid_at')
+
+    def test_bad_quantity(self):
+        bad = self.order(1)
+        bad['items'][0]['qty'] = 0
+        self.assert_rejected({'next_id': 2, 'orders': [bad]}, '品項')
+
+    def test_bad_table(self):
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, table=99)]}, '桌號')
+
+
+class TestRevenueWithOddData(ServerTestCase):
+
+    def test_missing_paid_time_does_not_break_counter_list(self):
+        with self.server.lock:
+            self.server.order_data['orders'].append(
+                {'id': 1, 'table': 1, 'status': PAID, 'total': 120, 'paid_at': None,
+                 'created_at': '2026-12-04 10:00:00',
+                 'items': [{'id': 1, 'name': '牛肉麵', 'price': 120, 'qty': 1, 'subtotal': 120}]})
+            self.server.order_data['next_id'] = 2
+        reply = self.connect_staff('counter').request('LIST_ORDERS')
+        self.assertTrue(reply['ok'], reply)
+
+
 if __name__ == '__main__':
     unittest.main()
