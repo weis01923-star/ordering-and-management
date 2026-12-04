@@ -557,5 +557,77 @@ class TestHousekeeping(ServerTestCase):
         self.assertFalse([k for k in self.server.last_warning if k.endswith('-{}'.format(conn_id))])
 
 
+
+# ---------------- 第 4 批：測試補強 ----------------
+
+class TestSimultaneousStaffActions(ServerTestCase):
+    """兩個櫃檯同時處理同一張單：只能有一個成功。"""
+
+    def race(self, actions):
+        order_id = self.place_order()
+        self.connect_staff('chef').request('MARK_DONE', id=order_id)
+        counters = [self.connect_staff('counter') for _ in actions]
+        start = threading.Event()
+        results = []
+
+        def run(conn, cmd):
+            start.wait()
+            results.append(conn.request(cmd, id=order_id)['ok'])
+
+        threads = [threading.Thread(target=run, args=(c, cmd)) for c, cmd in zip(counters, actions)]
+        for thread in threads:
+            thread.start()
+        start.set()
+        for thread in threads:
+            thread.join(timeout=5)
+        return results, self.server.orders_snapshot()['orders'][0]
+
+    def test_pay_twice_at_once(self):
+        results, order = self.race(['PAY', 'PAY'])
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(order['status'], PAID)
+
+    def test_pay_and_void_at_once(self):
+        results, order = self.race(['PAY', 'VOID'])
+        self.assertEqual(sorted(results), [False, True])
+        self.assertIn(order['status'], (PAID, 'VOID'))
+
+
+class TestSaveFailures(ServerTestCase):
+    """存檔失敗（例如硬碟滿、檔案被鎖住）：回覆失敗，而且資料要回到原本的樣子。"""
+
+    def broken_disk(self):
+        def fail(path, data):
+            raise OSError('模擬：硬碟寫入失敗')
+        return mock.patch('server.save_json', fail)
+
+    def test_failed_order_leaves_no_trace(self):
+        conn = self.connect_customer(3)
+        with self.broken_disk():
+            reply = conn.request('ORDER', items=[{'id': 1, 'qty': 1}])
+        self.assertFalse(reply['ok'])
+        self.assertEqual(self.server.orders_snapshot()['orders'], [])
+        # 修好之後再點，編號還是從 1 開始
+        self.assertEqual(conn.request('ORDER', items=[{'id': 1, 'qty': 1}])['order']['id'], 1)
+
+    def test_failed_status_change_is_undone(self):
+        order_id = self.place_order()
+        chef = self.connect_staff('chef')
+        with self.broken_disk():
+            self.assertFalse(chef.request('MARK_DONE', id=order_id)['ok'])
+        self.assertEqual(self.server.orders_snapshot()['orders'][0]['status'], 'PENDING')
+        self.assertTrue(chef.request('MARK_DONE', id=order_id)['ok'])
+
+    def test_failed_menu_change_is_undone(self):
+        with self.broken_disk():
+            with self.assertRaises(OSError):
+                self.server.add_dish('滷肉飯', 35)
+            with self.assertRaises(OSError):
+                self.server.set_price(1, 999)
+        self.assertEqual(len(self.server.menu_snapshot()), 5)
+        self.assertEqual(self.server.menu_snapshot()[0]['price'], 120)
+        self.assertEqual(self.server.add_dish('滷肉飯', 35)['id'], 6)    # 編號沒有被浪費掉
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -13,6 +13,8 @@ import unittest
 
 from helpers import ServerTestCase
 
+from client_base import ConnectionLost
+
 from protocol import MessageReader, encode_message
 
 
@@ -56,7 +58,7 @@ class TestTimeouts(ServerTestCase):
         conn = self.connect()
         conn.request('MENU')            # 一直查菜單但不報到，一樣會被斷線
         time.sleep(0.7)
-        with self.assertRaises(Exception):
+        with self.assertRaises(ConnectionLost):
             conn.request('MENU')
 
     def test_after_hello_no_time_limit(self):
@@ -123,7 +125,7 @@ class TestRateLimit(ServerTestCase):
         conn = self.connect_customer(1)
         for _ in range(8):
             self.assertTrue(conn.request('MENU')['ok'])
-            time.sleep(0.25)
+            time.sleep(0.3)      # 每秒約 3 個，遠低於上限 5 個（留足夠餘裕，避免電腦忙時誤判）
 
 
 class TestLoginLock(ServerTestCase):
