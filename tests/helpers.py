@@ -85,7 +85,14 @@ class ServerTestCase(unittest.TestCase):
         self.server.stop()
         self.thread.join(timeout=3)
         self.listener.close()
+        if self.thread.is_alive():
+            self.fail('測試結束時，接受連線的執行緒沒有結束')
         if not self.server.shutdown(timeout=3):
+            self.fail('測試結束時，伺服器還有處理中的操作沒有完成')
+        deadline = time.monotonic() + 3
+        while self.server.alive_workers() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if self.server.alive_workers():
             self.fail('測試結束時，伺服器還有服務客戶端的執行緒沒有結束')
 
     def raw_socket(self):

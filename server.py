@@ -47,6 +47,8 @@ MAX_LOGIN_FAILURES = 5         # 同一台電腦、同一個角色，密碼連�
 LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
 LOG_MAX_BYTES = 1024 * 1024    # server.log 超過 1 MB 就換新檔（保留 3 份舊的）
 IDLE_POLL = 0.5                # 等訊息的連線每幾秒醒來一次，看看要不要關閉、有沒有被踢
+MAX_PRICE = 99999              # 菜品價格上限
+TIME_FORMAT = '%Y-%m-%d %H:%M:%S'   # 訂單裡的時間格式
 SHUTDOWN_TIMEOUT = 30          # 關閉時最多等正在處理的操作幾秒
 
 # 只是查詢、不會改資料的指令；廚師和櫃檯自動刷新時會一直送，不寫進 log 避免洗版
@@ -96,7 +98,7 @@ def is_int(value):
 
 
 def now_text():
-    return time.strftime('%Y-%m-%d %H:%M:%S')
+    return time.strftime(TIME_FORMAT)
 
 
 # ---------- 讀取資料檔 ----------
@@ -169,6 +171,17 @@ def load_orders(path):
     return data
 
 
+def is_time_text(value):
+    """是不是伺服器寫的時間格式，例如 2026-12-04 10:57:12。"""
+    if not isinstance(value, str):
+        return False
+    try:
+        time.strptime(value, TIME_FORMAT)
+        return True
+    except ValueError:
+        return False
+
+
 # 各狀態一定要有的時間欄位（伺服器每次改狀態都會寫上）
 REQUIRED_TIMES = {PENDING: ('created_at',),
                   DONE: ('created_at', 'done_at'),
@@ -190,22 +203,23 @@ def check_order_record(order, bad):
         raise bad('{} 沒有品項'.format(where))
     total = 0
     for item in items:
-        if not (isinstance(item, dict) and isinstance(item.get('name'), str)
-                and is_int(item.get('price')) and item['price'] >= 0
+        if not (isinstance(item, dict) and is_int(item.get('id'))
+                and isinstance(item.get('name'), str)
+                and is_int(item.get('price')) and 0 <= item['price'] <= MAX_PRICE
                 and is_int(item.get('qty')) and MIN_QTY <= item['qty'] <= MAX_QTY):
-            raise bad('{} 的品項格式錯誤（品名、價格、數量）'.format(where))
+            raise bad('{} 的品項格式錯誤（編號、品名、價格、數量）'.format(where))
         subtotal = item['price'] * item['qty']
-        if 'subtotal' in item and item['subtotal'] != subtotal:
+        if 'subtotal' in item and (not is_int(item['subtotal']) or item['subtotal'] != subtotal):
             raise bad('{} 的「{}」小計應該是 {}'.format(where, item['name'], subtotal))
         total += subtotal
-    if order.get('total') != total:
+    if not is_int(order.get('total')) or order['total'] != total:
         raise bad('{} 的總額是 {}，但品項加起來是 {}'.format(where, safe_text(order.get('total')), total))
     for field in REQUIRED_TIMES[status]:
-        if not isinstance(order.get(field), str):
+        if field not in order:
             raise bad('{} 是「{}」，缺少 {}'.format(where, STATUS_LABELS[status], field))
-    for field in ('done_at', 'paid_at', 'voided_at'):
-        if field in order and not isinstance(order[field], str):
-            raise bad('{} 的 {} 格式錯誤'.format(where, field))
+    for field in ('created_at', 'done_at', 'paid_at', 'voided_at'):
+        if field in order and not is_time_text(order[field]):
+            raise bad('{} 的 {} 不是正確的時間格式（例如 2026-12-04 10:57:12）'.format(where, field))
 
 
 def load_accounts(path):
@@ -261,6 +275,7 @@ class OrderServer:
         self.next_conn_id = 1
         self.login_failures = {}                   # (IP, 角色) → {count, last, locked_until}
         self.last_warning = {}                     # 避免被攻擊時同樣的警告洗版
+        self.next_warning_prune = time.monotonic() + 60
 
         # 指令名稱 → (處理函式, 可以使用的角色；None 代表誰都能用)
         self.handlers = {
@@ -411,11 +426,12 @@ class OrderServer:
             if now - self.last_warning.get(key, float('-inf')) < 5:
                 return
             self.last_warning[key] = now
-            if len(self.last_warning) > 1000:
-                # 被很多不同 IP 攻擊時這裡會越積越多：清掉一分鐘以前的
+            if now >= self.next_warning_prune:
+                # 每分鐘清一次一分鐘以前的紀錄（被很多不同 IP 攻擊時才不會越積越多）
                 for old_key, when in list(self.last_warning.items()):
                     if now - when > 60:
                         del self.last_warning[old_key]
+                self.next_warning_prune = now + 60
         log.warning(message, *args)
 
     def handle_conversation(self, sock, session):
@@ -880,7 +896,7 @@ def create_listener(address):
     except OSError:
         listener.close()
         raise
-    print('Listening at {}'.format(address))
+    print('Listening at {}'.format(listener.getsockname()), flush=True)
     return listener
 
 
@@ -892,8 +908,8 @@ def check_dish_name(name):
 
 
 def check_price(price):
-    if not is_int(price) or not 0 <= price <= 99999:
-        raise ValueError('價格必須是 0–99999 的整數')
+    if not is_int(price) or not 0 <= price <= MAX_PRICE:
+        raise ValueError('價格必須是 0–{} 的整數'.format(MAX_PRICE))
 
 
 def who(session):
@@ -944,7 +960,11 @@ def main():
         print('錯誤：{}'.format(e), file=sys.stderr)
         return 1
     try:
-        switch = setup_logging()
+        try:
+            switch = setup_logging()
+        except OSError as e:
+            print('錯誤：無法開啟 log 檔 {}（{}）'.format(LOG_FILE, e), file=sys.stderr)
+            return 1
         try:
             server = OrderServer()
         except Exception as e:     # 資料檔格式錯誤（ValueError）、讀不到檔案（OSError）等

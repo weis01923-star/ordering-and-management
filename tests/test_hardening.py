@@ -486,7 +486,9 @@ class TestLoginLockPerRole(ServerTestCase):
         for thread in threads:
             thread.join(timeout=5)
         self.assertEqual(len(replies), 12)                # 12 個都有結果
+        locked = [r for r in replies if '太多次' in r]
         plain_wrong = [r for r in replies if r == '密碼錯誤']
+        self.assertEqual(len(locked) + len(plain_wrong), 12, replies)   # 沒有意外斷線
         self.assertLessEqual(len(plain_wrong), 2)        # 第 3 次起都是「太多次」
 
 
@@ -771,8 +773,8 @@ class TestOrdersFileDeepCheck(TestOrdersFileCheck):
         self.assert_rejected({'next_id': 2, 'orders': [self.order(1, status=['PAID'])]}, '狀態')
 
     def test_paid_without_paid_time(self):
-        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, status='PAID', done_at='x',
-                                                                   paid_at=None)]}, 'paid_at')
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(
+            1, status='PAID', done_at='2026-12-04 10:05:00', paid_at=None)]}, 'paid_at')
 
     def test_bad_quantity(self):
         bad = self.order(1)
@@ -781,6 +783,25 @@ class TestOrdersFileDeepCheck(TestOrdersFileCheck):
 
     def test_bad_table(self):
         self.assert_rejected({'next_id': 2, 'orders': [self.order(1, table=99)]}, '桌號')
+
+    def test_money_must_be_whole_numbers(self):
+        self.assert_rejected({'next_id': 2, 'orders': [self.order(1, total=120.0)]}, '總額')
+        bad = self.order(1)
+        bad['items'][0]['subtotal'] = 120.0
+        self.assert_rejected({'next_id': 2, 'orders': [bad]}, '小計')
+
+    def test_item_needs_id_and_sane_price(self):
+        bad = self.order(1)
+        del bad['items'][0]['id']
+        self.assert_rejected({'next_id': 2, 'orders': [bad]}, '品項')
+        bad = self.order(1, total=100000)
+        bad['items'][0].update(price=100000, subtotal=100000)
+        self.assert_rejected({'next_id': 2, 'orders': [bad]}, '品項')
+
+    def test_times_must_be_real_times(self):
+        for paid_at in ('', '2026-12-04 亂寫'):
+            self.assert_rejected({'next_id': 2, 'orders': [self.order(
+                1, status='PAID', done_at='2026-12-04 10:05:00', paid_at=paid_at)]}, 'paid_at')
 
 
 class TestRevenueWithOddData(ServerTestCase):
@@ -844,11 +865,22 @@ class TestLoginDeadlineStartsAtAccept(ServerTestCase):
 
 class TestWarningCleanup(ServerTestCase):
 
+    def test_old_warning_keys_are_pruned_every_minute(self):
+        """就算舊紀錄不多，過了一分鐘也會清掉（不是等到 1000 筆才清）。"""
+        old = time.monotonic() - 3600
+        with self.server.conn_lock:
+            for n in range(10):
+                self.server.last_warning['reject-10.0.0.{}'.format(n)] = old
+            self.server.next_warning_prune = 0          # 假裝已經過了一分鐘
+        self.server.warn_once('test', '測試')
+        self.assertEqual(list(self.server.last_warning), ['test'])
+
     def test_old_warning_keys_are_pruned(self):
         old = time.monotonic() - 3600
         with self.server.conn_lock:
             for n in range(1500):
                 self.server.last_warning['reject-10.0.{}.{}'.format(n // 250, n % 250)] = old
+            self.server.next_warning_prune = 0          # 假裝已經過了一分鐘
         self.server.warn_once('test', '測試')
         self.assertLess(len(self.server.last_warning), 10)
 

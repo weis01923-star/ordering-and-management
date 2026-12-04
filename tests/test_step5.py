@@ -133,17 +133,14 @@ class TestServerProgram(unittest.TestCase):
                 shutil.copy(os.path.join(ROOT, name), self.tmp)
         os.mkdir(os.path.join(self.tmp, 'data'))
         copy_fixtures(os.path.join(self.tmp, 'data'))
-        probe = socket.socket()
-        probe.bind(('127.0.0.1', 0))
-        self.port = probe.getsockname()[1]
-        probe.close()
 
     def run_server(self, keyboard_input):
         import subprocess
         import sys
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        # 埠號 0：讓作業系統挑一個沒人用的，不會跟別的程式搶
         result = subprocess.run(
-            [sys.executable, os.path.join(self.tmp, 'server.py'), '127.0.0.1', '-p', str(self.port)],
+            [sys.executable, os.path.join(self.tmp, 'server.py'), '127.0.0.1', '-p', '0'],
             input=keyboard_input.encode('utf-8'), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=env, timeout=15)
         return result.stdout.decode('utf-8')
@@ -160,15 +157,15 @@ class TestServerProgram(unittest.TestCase):
         with open(os.path.join(self.tmp, 'server.log'), encoding='utf-8') as f:
             self.assertIn('伺服器新增菜品 #6 滷肉飯 35 元', f.read())
 
-    def start_background_server(self, folder, port):
-        """在背景開一個伺服器（主控台保持開著），等它開始接受連線。"""
-        import socket
+    def start_background_server(self, folder):
+        """在背景開一個伺服器（埠號由作業系統挑），回傳它實際使用的埠號。"""
+        import ast
         import subprocess
         import sys
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
         proc = subprocess.Popen(
-            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(port)],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', '0'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
 
         def finish():
             try:
@@ -178,58 +175,53 @@ class TestServerProgram(unittest.TestCase):
             except Exception:
                 proc.kill()
                 proc.wait()
+            proc.stdout.close()
         self.addCleanup(finish)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
-                return proc
-            except OSError:
-                time.sleep(0.1)
-        self.fail('背景伺服器沒有啟動')
+        line = proc.stdout.readline().decode('utf-8')     # 例如 Listening at ('127.0.0.1', 51234)
+        self.assertIn('Listening at', line)
+        return ast.literal_eval(line.split('Listening at', 1)[1].strip())[1]
 
-    def test_second_server_on_same_data_is_refused(self):
-        self.start_background_server(self.tmp, self.port)
-        import socket
-        probe = socket.socket()
-        probe.bind(('127.0.0.1', 0))
-        other_port = probe.getsockname()[1]
-        probe.close()
+    def run_server_in(self, folder, port, keyboard_input='quit\n'):
         import subprocess
         import sys
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
         result = subprocess.run(
-            [sys.executable, os.path.join(self.tmp, 'server.py'), '127.0.0.1', '-p', str(other_port)],
-            input=b'quit\n', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=15)
-        output = result.stdout.decode('utf-8')
-        self.assertIn('另一個伺服器正在使用', output)
-        self.assertNotIn('伺服器啟動', output)
-        self.assertNotIn('Logging error', output)
-        self.assertEqual(result.returncode, 1)          # 啟動失敗要回報失敗
-
-    def test_second_server_on_same_port_is_refused(self):
-        import shutil
-        import tempfile
-        self.start_background_server(self.tmp, self.port)
-        other = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, other, True)
-        shutil.copytree(self.tmp, os.path.join(other, 'copy'),
-                        ignore=shutil.ignore_patterns('server.lock', 'server.log*', '*.tmp'))
-        output, code = self.run_server_in(os.path.join(other, 'copy'), 'quit\n')
-        self.assertIn('無法在', output)
-        self.assertNotIn('伺服器啟動', output)
-        self.assertEqual(code, 1)
-
-    def run_server_in(self, folder, keyboard_input):
-        import subprocess
-        import sys
-        env = dict(os.environ, PYTHONIOENCODING='utf-8')
-        result = subprocess.run(
-            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(self.port)],
+            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(port)],
             input=keyboard_input.encode('utf-8'), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=env, timeout=15)
         return result.stdout.decode('utf-8'), result.returncode
 
+    def test_server_reports_its_real_port(self):
+        port = self.start_background_server(self.tmp)
+        self.assertGreater(port, 0)
+
+    def test_second_server_on_same_data_is_refused(self):
+        self.start_background_server(self.tmp)
+        output, code = self.run_server_in(self.tmp, 0)
+        self.assertIn('另一個伺服器正在使用', output)
+        self.assertNotIn('伺服器啟動', output)
+        self.assertNotIn('Logging error', output)
+        self.assertEqual(code, 1)          # 啟動失敗要回報失敗
+
+    def test_second_server_on_same_port_is_refused(self):
+        import shutil
+        import tempfile
+        port = self.start_background_server(self.tmp)
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        shutil.copytree(self.tmp, os.path.join(other, 'copy'),
+                        ignore=shutil.ignore_patterns('server.lock', 'server.log*', '*.tmp'))
+        output, code = self.run_server_in(os.path.join(other, 'copy'), port)
+        self.assertIn('無法在', output)
+        self.assertNotIn('伺服器啟動', output)
+        self.assertEqual(code, 1)
+
+    def test_log_file_that_cannot_be_opened(self):
+        os.mkdir(os.path.join(self.tmp, 'server.log'))     # 故意讓 log 檔開不了
+        output, code = self.run_server_in(self.tmp, 0)
+        self.assertIn('無法開啟 log 檔', output)
+        self.assertNotIn('Traceback', output)
+        self.assertEqual(code, 1)
 
 if __name__ == '__main__':
     unittest.main()
