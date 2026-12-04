@@ -44,7 +44,7 @@ class TestMenuCommands(ConsoleTestCase):
     def test_change_price_saves_file(self):
         self.run_command('price 1 130')
         with open(os.path.join(self.tmp, 'menu.json'), encoding='utf-8') as f:
-            self.assertEqual(json.load(f)[0]['price'], 130)
+            self.assertEqual(json.load(f)['dishes'][0]['price'], 130)
 
     def test_price_change_does_not_affect_old_orders(self):
         self.place_order(items=[{'id': 1, 'qty': 1}])
@@ -63,7 +63,7 @@ class TestMenuCommands(ConsoleTestCase):
     def test_new_id_after_remove_is_not_reused(self):
         self.run_command('remove 5')
         self.run_command('add 綠茶 25')
-        self.assertEqual(self.server.menu_snapshot()[-1]['id'], 5)   # 目前最大是 4，所以是 5
+        self.assertEqual(self.server.menu_snapshot()[-1]['id'], 6)   # 移除的 5 號不會被重用
 
     def test_bad_inputs(self):
         for line, expected in [('add 滷肉飯', '用法'),
@@ -156,7 +156,7 @@ class TestServerProgram(unittest.TestCase):
         self.assertIn('目前沒有人連線', output)
         self.assertIn('伺服器關閉', output)
         with open(os.path.join(self.tmp, 'data', 'menu.json'), encoding='utf-8') as f:
-            self.assertEqual(json.load(f)[-1]['name'], '滷肉飯')
+            self.assertEqual(json.load(f)['dishes'][-1]['name'], '滷肉飯')
         with open(os.path.join(self.tmp, 'server.log'), encoding='utf-8') as f:
             self.assertIn('伺服器新增菜品 #6 滷肉飯 35 元', f.read())
 

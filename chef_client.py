@@ -100,23 +100,27 @@ class ChefScreen:
 
     def run(self):
         while True:
-            reply = fetch_orders(self.conn)
-            summary = self.summary(reply['orders']) if reply else '（無法取得訂單）'
-            print(OPTIONS.format(summary=summary))
-            choice = input('請選擇> ').strip()
-            if choice == '1':
-                self.show_orders()
-            elif choice == '2':
-                self.mark_done()
-            elif choice == '3':
-                self.hide()
-            elif choice == '4':
-                self.last_snapshot = None
-                watch(self.refresh)
-            elif choice == '0':
-                return
-            else:
-                print('沒有這個選項，請重新輸入')
+            try:
+                reply = fetch_orders(self.conn)
+                summary = self.summary(reply['orders']) if reply else '（無法取得訂單）'
+                print(OPTIONS.format(summary=summary))
+                choice = input('請選擇> ').strip()
+                if choice == '1':
+                    self.show_orders()
+                elif choice == '2':
+                    self.mark_done()
+                elif choice == '3':
+                    self.hide()
+                elif choice == '4':
+                    self.last_snapshot = None
+                    watch(self.refresh)
+                elif choice == '0':
+                    return
+                else:
+                    print('沒有這個選項，請重新輸入')
+            except KeyboardInterrupt:
+                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
+                print('\n（已取消。要離開請選 0）')
 
 
 def main():

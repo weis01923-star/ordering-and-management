@@ -87,6 +87,20 @@ def choose_dishes(dishes):
         print('已加入：{} x{}（這道菜目前共 {} 份）'.format(name, qty, cart[dish_id]))
 
 
+def show_details(cart, dishes):
+    """印出這次點餐的明細和總金額。"""
+    rows = []
+    total = 0
+    for dish_id, qty in cart.items():
+        dish = dishes[dish_id]
+        subtotal = dish['price'] * qty
+        total += subtotal
+        rows.append([dish['name'], dish['price'], qty, subtotal])
+    print('\n======== 訂單明細 ========')
+    print_table(['品名', '單價', '數量', '小計'], rows)
+    print('總金額：{} 元'.format(total))
+
+
 def place_order(conn):
     menu = fetch_menu(conn)
     if menu is None:
@@ -99,29 +113,47 @@ def place_order(conn):
         print('沒有點任何東西，已取消這次點餐')
         return
 
-    rows = []
-    total = 0
-    for dish_id, qty in cart.items():
-        dish = dishes[dish_id]
-        subtotal = dish['price'] * qty
-        total += subtotal
-        rows.append([dish['name'], dish['price'], qty, subtotal])
-    print('\n======== 訂單明細 ========')
-    print_table(['品名', '單價', '數量', '小計'], rows)
-    print('總金額：{} 元'.format(total))
-    print('注意：送出後就不能取消，請確認無誤。')
-    if not ask_yes_no('確定送出？(y/n)> '):
-        print('已放棄這次點餐，沒有送出')
-        return
+    while True:
+        show_details(cart, dishes)
+        print('注意：送出後就不能取消，請確認無誤。')
+        if not ask_yes_no('確定送出？(y/n)> '):
+            print('已放棄這次點餐，沒有送出')
+            return
 
-    items = [{'id': dish_id, 'qty': qty} for dish_id, qty in cart.items()]
-    reply = conn.request('ORDER', items=items)
-    if not reply.get('ok'):
-        print('點餐失敗：{}'.format(reply.get('error')))
-        return
-    order = reply['order']
-    print('點餐成功！訂單編號 #{}，金額 {} 元，狀態：{}'.format(
-        order['id'], order['total'], STATUS_LABELS.get(order['status'], order['status'])))
+        # 附上確認時看到的品名和價格；如果菜單剛好被改了，伺服器會拒絕，請顧客重新確認
+        items = [{'id': dish_id, 'qty': qty,
+                  'name': dishes[dish_id]['name'], 'price': dishes[dish_id]['price']}
+                 for dish_id, qty in cart.items()]
+        try:
+            reply = conn.request('ORDER', items=items)
+        except ConnectionLost as e:
+            raise ConnectionLost(
+                '{}\n注意：剛才的訂單不確定有沒有成立。請重新開啟程式，'
+                '先選「3. 查我的訂單」確認，不要直接再點一次。'.format(e))
+        if reply.get('ok'):
+            order = reply['order']
+            print('點餐成功！訂單編號 #{}，金額 {} 元，狀態：{}'.format(
+                order['id'], order['total'], STATUS_LABELS.get(order['status'], order['status'])))
+            return
+        if not reply.get('menu_changed'):
+            print('點餐失敗：{}'.format(reply.get('error')))
+            return
+
+        # 菜單在顧客確認的時候被改了：拿最新菜單，重新顯示明細再問一次
+        print('\n{}'.format(reply.get('error')))
+        old_names = {dish_id: dishes[dish_id]['name'] for dish_id in cart}
+        menu = fetch_menu(conn)
+        if menu is None:
+            return
+        dishes = {dish['id']: dish for dish in menu}
+        for dish_id in list(cart):
+            if dish_id not in dishes:
+                print('「{}」已經下架，從這次點餐移除'.format(old_names[dish_id]))
+                del cart[dish_id]
+        if not cart:
+            print('點的菜都下架了，已取消這次點餐')
+            return
+        print('以下是更新後的內容，請再確認一次：')
 
 
 def show_my_orders(conn, table):
@@ -150,18 +182,22 @@ def main():
     try:
         table = login(conn)
         while True:
-            print(OPTIONS.format(table=table))
-            choice = input('請選擇> ').strip()
-            if choice == '1':
-                show_menu(conn)
-            elif choice == '2':
-                place_order(conn)
-            elif choice == '3':
-                show_my_orders(conn, table)
-            elif choice == '0':
-                break
-            else:
-                print('沒有這個選項，請重新輸入')
+            try:
+                print(OPTIONS.format(table=table))
+                choice = input('請選擇> ').strip()
+                if choice == '1':
+                    show_menu(conn)
+                elif choice == '2':
+                    place_order(conn)
+                elif choice == '3':
+                    show_my_orders(conn, table)
+                elif choice == '0':
+                    break
+                else:
+                    print('沒有這個選項，請重新輸入')
+            except KeyboardInterrupt:
+                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
+                print('\n（已取消。要離開請選 0）')
     except ConnectionLost as e:
         print(e)
     except (EOFError, KeyboardInterrupt):

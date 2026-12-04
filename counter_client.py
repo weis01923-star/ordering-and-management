@@ -68,12 +68,14 @@ class CounterScreen:
         if order_id == 0:
             return
         order = self.find(order_id)
-        if order is not None:
-            print('訂單 #{}（{} 號桌）：{}，共 {} 元'.format(
-                order_id, order['table'], describe_items(order['items']), order['total']))
-            if not ask_yes_no('確定收款結帳？(y/n)> '):
-                print('已取消')
-                return
+        if order is None:
+            print('找不到訂單 #{}（可能不存在、已從畫面刪除，或剛才查詢失敗），沒有結帳'.format(order_id))
+            return
+        print('訂單 #{}（{} 號桌）：{}，共 {} 元'.format(
+            order_id, order['table'], describe_items(order['items']), order['total']))
+        if not ask_yes_no('確定收款結帳？(y/n)> '):
+            print('已取消')
+            return
         reply = self.conn.request('PAY', id=order_id)
         if reply.get('ok'):
             print('訂單 #{} 已結帳，收款 {} 元'.format(order_id, reply['order']['total']))
@@ -85,9 +87,11 @@ class CounterScreen:
         if order_id == 0:
             return
         order = self.find(order_id)
-        if order is not None:
-            print('訂單 #{}（{} 號桌）：{}，共 {} 元'.format(
-                order_id, order['table'], describe_items(order['items']), order['total']))
+        if order is None:
+            print('找不到訂單 #{}（可能不存在、已從畫面刪除，或剛才查詢失敗），沒有作廢'.format(order_id))
+            return
+        print('訂單 #{}（{} 號桌）：{}，共 {} 元'.format(
+            order_id, order['table'], describe_items(order['items']), order['total']))
         print('注意：作廢後不能復原（伺服器會保留紀錄）。')
         if not ask_yes_no('確定作廢？(y/n)> '):
             print('已取消')
@@ -123,24 +127,28 @@ class CounterScreen:
 
     def run(self):
         while True:
-            reply = fetch_orders(self.conn)
-            print(OPTIONS.format(summary=summary(reply) if reply else '（無法取得訂單）'))
-            choice = input('請選擇> ').strip()
-            if choice == '1':
-                self.show_orders()
-            elif choice == '2':
-                self.pay()
-            elif choice == '3':
-                self.void()
-            elif choice == '4':
-                self.hide()
-            elif choice == '5':
-                self.last_snapshot = None
-                watch(self.refresh)
-            elif choice == '0':
-                return
-            else:
-                print('沒有這個選項，請重新輸入')
+            try:
+                reply = fetch_orders(self.conn)
+                print(OPTIONS.format(summary=summary(reply) if reply else '（無法取得訂單）'))
+                choice = input('請選擇> ').strip()
+                if choice == '1':
+                    self.show_orders()
+                elif choice == '2':
+                    self.pay()
+                elif choice == '3':
+                    self.void()
+                elif choice == '4':
+                    self.hide()
+                elif choice == '5':
+                    self.last_snapshot = None
+                    watch(self.refresh)
+                elif choice == '0':
+                    return
+                else:
+                    print('沒有這個選項，請重新輸入')
+            except KeyboardInterrupt:
+                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
+                print('\n（已取消。要離開請選 0）')
 
 
 def main():

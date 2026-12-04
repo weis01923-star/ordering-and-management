@@ -2,10 +2,12 @@
 三個客戶端（顧客、廚師、櫃檯）共用的程式：連線、送出請求、讀取輸入、印出表格。
 """
 
+import contextlib
 import getpass
 import signal
 import socket
 import sys
+import threading
 import time
 import unicodedata
 
@@ -13,8 +15,38 @@ from protocol import (ROLE_LABELS, STATUS_LABELS, MessageReader, ProtocolError,
                       ReadTimeout, describe_items, send_message)
 
 
+# 客戶端可以收的回覆上限。伺服器的回覆是可信任的，訂單多的時候清單會很長，
+# 所以比伺服器收訊息的 64 KB 上限大很多（約可容納數萬張訂單）。
+CLIENT_MAX_REPLY_BYTES = 16 * 1024 * 1024
+
+
 class ConnectionLost(Exception):
     """和伺服器的連線中斷了。"""
+
+
+@contextlib.contextmanager
+def defer_ctrl_c():
+    """一問一答進行到一半時按 Ctrl+C：先記下來，等這次的回覆收完再處理。
+
+    如果在「送出問題、還沒收到答案」的瞬間直接中斷，伺服器的答案會留在連線裡，
+    下一次提問就會收到上一題的答案（問答錯位）。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pressed = []
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: pressed.append(True))
+    try:
+        yield
+    except BaseException:
+        signal.signal(signal.SIGINT, previous)
+        raise
+    signal.signal(signal.SIGINT, previous)
+    if pressed:
+        if callable(previous) and previous is not signal.default_int_handler:
+            previous(signal.SIGINT, None)      # 例如自動刷新模式自己的處理方式
+        elif previous != signal.SIG_IGN:
+            raise KeyboardInterrupt
 
 
 class ServerConnection:
@@ -28,12 +60,16 @@ class ServerConnection:
 
     def open(self):
         self.sock = socket.create_connection(self.address, timeout=self.timeout)
-        self.reader = MessageReader(self.sock)
+        self.reader = MessageReader(self.sock, max_bytes=CLIENT_MAX_REPLY_BYTES)
 
     def request(self, cmd, **fields):
         """送出一個指令，等伺服器回覆，回傳回覆的 dict。"""
         message = {'cmd': cmd}
         message.update(fields)
+        with defer_ctrl_c():
+            return self._exchange(message)
+
+    def _exchange(self, message):
         try:
             send_message(self.sock, message)
             return self.reader.read_message()

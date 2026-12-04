@@ -71,31 +71,81 @@ def now_text():
 # ---------- 讀取資料檔 ----------
 
 def load_menu(path):
-    """讀取菜單檔，並檢查格式是否正確。"""
+    """讀取菜單檔，回傳 (菜品清單, 下一個菜品編號)。
+
+    格式：{"next_id": 6, "dishes": [{"id": 1, "name": "牛肉麵", "price": 120}, ...]}
+    next_id 記住「下一道新菜要用的編號」，移除的菜編號不會被重用。
+    也看得懂舊格式（只有清單），這時 next_id 回傳 None，由伺服器自己算。
+    """
     with open(path, encoding='utf-8') as f:
-        menu = json.load(f)
-    if not isinstance(menu, list):
-        raise ValueError('{} 的內容必須是清單 [...]'.format(path))
-    for item in menu:
+        data = json.load(f)
+    if isinstance(data, list):
+        dishes, next_id = data, None
+    elif isinstance(data, dict) and isinstance(data.get('dishes'), list) and is_int(data.get('next_id')):
+        dishes, next_id = data['dishes'], data['next_id']
+    else:
+        raise ValueError('{} 格式不正確：應該是 {{"next_id": 數字, "dishes": [...]}}'.format(path))
+    ids = set()
+    for item in dishes:
         if not (isinstance(item, dict)
                 and is_int(item.get('id'))
                 and isinstance(item.get('name'), str)
                 and is_int(item.get('price'))
                 and item['price'] >= 0):
             raise ValueError('{} 裡有格式錯誤的品項：{}'.format(path, item))
-    return menu
+        if item['id'] in ids:
+            raise ValueError('{} 裡菜品編號 {} 重複'.format(path, item['id']))
+        ids.add(item['id'])
+    if next_id is not None and ids and next_id <= max(ids):
+        raise ValueError('{} 的 next_id（{}）必須大於目前最大的菜品編號 {}'.format(path, next_id, max(ids)))
+    return dishes, next_id
 
 
 def load_orders(path):
-    """讀取訂單檔；第一次啟動還沒有檔案時，從空的開始。"""
+    """讀取訂單檔並逐筆檢查；第一次啟動還沒有檔案時，從空的開始。
+
+    檔案內容有問題時丟出 ValueError、說明是哪裡錯，讓伺服器停下來，
+    而不是帶著錯誤的資料繼續跑（例如編號重複，會操作到錯的訂單）。
+    """
     data = load_json(path, {'next_id': 1, 'orders': []})
+
+    def bad(message):
+        return ValueError('{} 格式不正確：{}（請檢查，或先備份後刪除這個檔案）'.format(path, message))
+
     if not (isinstance(data, dict) and is_int(data.get('next_id'))
             and isinstance(data.get('orders'), list)):
-        raise ValueError('{} 格式不正確，請檢查或先備份後刪除'.format(path))
+        raise bad('最外層要有 next_id（數字）和 orders（清單）')
+    ids = set()
+    for number, order in enumerate(data['orders'], 1):
+        where = '第 {} 筆訂單'.format(number)
+        if not isinstance(order, dict) or not is_int(order.get('id')):
+            raise bad(where + '沒有正確的 id')
+        if order['id'] in ids:
+            raise bad('訂單編號 #{} 重複'.format(order['id']))
+        ids.add(order['id'])
+        if not is_int(order.get('table')) or not is_int(order.get('total')):
+            raise bad(where + '的 table 或 total 不是數字')
+        if order.get('status') not in STATUS_LABELS:
+            raise bad(where + '的狀態「{}」不認得'.format(order.get('status')))
+        if not isinstance(order.get('created_at'), str):
+            raise bad(where + '缺少 created_at')
+        items = order.get('items')
+        if not isinstance(items, list) or not items or not all(
+                isinstance(item, dict) and isinstance(item.get('name'), str)
+                and is_int(item.get('price')) and is_int(item.get('qty')) for item in items):
+            raise bad(where + '的品項格式錯誤')
+    if ids and data['next_id'] <= max(ids):
+        raise bad('next_id（{}）必須大於目前最大的訂單編號 #{}'.format(data['next_id'], max(ids)))
+
     # hidden：廚師、櫃檯各自「刪除（隱藏）」了哪些訂單。訂單本身永遠不刪。
+    # 舊的檔案沒有 hidden，自動補上空的。
     hidden = data.setdefault('hidden', {})
+    if not isinstance(hidden, dict):
+        raise bad('hidden 必須是 {"chef": [...], "counter": [...]}')
     for role in HIDEABLE:
         hidden.setdefault(role, [])
+        if not (isinstance(hidden[role], list) and all(is_int(i) for i in hidden[role])):
+            raise bad('hidden 裡 {} 的內容必須是訂單編號的清單'.format(role))
     return data
 
 
@@ -121,8 +171,14 @@ class OrderServer:
         self.lock = threading.Lock()           # 保護菜單和訂單
         self.conn_lock = threading.Lock()      # 保護連線清單和防護用的計數
         self.stopping = threading.Event()
-        self.menu = load_menu(self.menu_file)
+        self.menu, self.next_dish_id = load_menu(self.menu_file)
         self.order_data = load_orders(self.orders_file)
+        if self.next_dish_id is None:
+            # 舊格式的菜單檔：從菜單和所有訂單裡出現過的菜品編號，找出下一個沒用過的
+            used = [d['id'] for d in self.menu]
+            used += [item['id'] for o in self.order_data['orders'] for item in o['items']
+                     if is_int(item.get('id'))]
+            self.next_dish_id = max(used + [0]) + 1
         self.accounts = load_accounts(os.path.join(data_dir, 'accounts.json'))
 
         # 防護設定放在物件上，測試時可以改小
@@ -397,21 +453,35 @@ class OrderServer:
             menu_by_id = {dish['id']: dish for dish in self.menu}
             order_items = []
             seen = set()
+            changes = []      # 顧客確認時看到的內容，和現在的菜單有哪裡不一樣
             for entry in items:
                 if not isinstance(entry, dict):
                     return error_reply('品項格式錯誤')
                 dish_id, qty = entry.get('id'), entry.get('qty')
                 if not is_int(dish_id) or dish_id not in menu_by_id:
-                    return error_reply('菜單上沒有編號 {} 的菜'.format(dish_id))
+                    if 'name' in entry or 'price' in entry:
+                        changes.append('「{}」已經下架'.format(safe_text(entry.get('name', dish_id))))
+                        continue
+                    return error_reply('菜單上沒有編號 {} 的菜'.format(safe_text(dish_id)))
                 if dish_id in seen:
                     return error_reply('同一道菜請合併成一項')
                 if not is_int(qty) or not MIN_QTY <= qty <= MAX_QTY:
                     return error_reply('數量必須是 {}–{} 的整數'.format(MIN_QTY, MAX_QTY))
                 seen.add(dish_id)
                 dish = menu_by_id[dish_id]
+                # 客戶端會附上確認時看到的品名和價格；跟現在不一樣就不能成立
+                if 'name' in entry and entry['name'] != dish['name']:
+                    changes.append('編號 {} 現在是「{}」'.format(dish_id, dish['name']))
+                elif 'price' in entry and entry['price'] != dish['price']:
+                    changes.append('{} {} → {} 元'.format(
+                        dish['name'], safe_text(entry['price']), dish['price']))
                 order_items.append({'id': dish_id, 'name': dish['name'],
                                     'price': dish['price'], 'qty': qty,
                                     'subtotal': dish['price'] * qty})
+
+            if changes:
+                return {'ok': False, 'menu_changed': True,
+                        'error': '菜單已更新（{}），請重新確認'.format('、'.join(changes))}
 
             backup = copy.deepcopy(self.order_data)
             order = {
@@ -447,9 +517,11 @@ class OrderServer:
                       if order['id'] not in hidden]
             reply = {'ok': True, 'orders': orders}
             if role == COUNTER:
-                # 已結帳的總金額（包含櫃檯已經刪除的，因為錢確實收了）
-                reply['paid_total'] = sum(order['total'] for order in self.order_data['orders']
-                                          if order['status'] == PAID)
+                # 今天結帳的總金額（包含櫃檯已經刪除的，因為錢確實收了）
+                today = time.strftime('%Y-%m-%d')
+                reply['paid_total'] = sum(
+                    order['total'] for order in self.order_data['orders']
+                    if order['status'] == PAID and order.get('paid_at', '').startswith(today))
         return reply
 
     def cmd_mark_done(self, request, session):
@@ -536,9 +608,9 @@ class OrderServer:
             if any(dish['name'] == name for dish in self.menu):
                 raise ValueError('菜單上已經有「{}」了'.format(name))
             backup = copy.deepcopy(self.menu)
-            dish = {'id': max([d['id'] for d in self.menu] + [0]) + 1,
-                    'name': name, 'price': price}
+            dish = {'id': self.next_dish_id, 'name': name, 'price': price}
             self.menu.append(dish)
+            self.next_dish_id += 1
             self.save_menu(backup)
         log.info('伺服器新增菜品 #%d %s %d 元', dish['id'], name, price)
         return dish
@@ -572,9 +644,13 @@ class OrderServer:
         raise ValueError('菜單上沒有編號 {} 的菜'.format(dish_id))
 
     def save_menu(self, backup):
+        """存菜單檔；失敗就還原（呼叫的人要先拿到 self.lock）。"""
         try:
-            save_json(self.menu_file, self.menu)
+            save_json(self.menu_file, {'next_id': self.next_dish_id, 'dishes': self.menu})
         except OSError:
+            # 新增菜品時 next_dish_id 已經加 1，失敗時一起還原
+            if len(backup) < len(self.menu):
+                self.next_dish_id -= 1
             self.menu = backup
             raise
 
