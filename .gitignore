@@ -3,3 +3,4 @@ __pycache__/
 server.log
 data/orders.json
 data/*.tmp
+data/server.lock

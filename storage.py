@@ -39,3 +39,26 @@ def save_json(path, data):
             if attempt == 4:
                 raise
             time.sleep(0.1)
+
+
+def lock_data_dir(data_dir):
+    """鎖住資料夾，確保同一時間只有一個伺服器在使用這份資料。
+
+    回傳一個檔案物件，伺服器執行期間要一直保留它；程式結束（包含當掉）時
+    作業系統會自動解鎖，不會留下「鎖住打不開」的問題。
+    已經有別的伺服器在用時，丟出 RuntimeError。
+    """
+    path = os.path.join(data_dir, 'server.lock')
+    handle = open(path, 'a+')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise RuntimeError('另一個伺服器正在使用 {} 這份資料；同一份資料只能開一個伺服器'.format(data_dir))
+    return handle

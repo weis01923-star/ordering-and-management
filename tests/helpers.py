@@ -1,5 +1,8 @@
 """
 各步驟測試共用的工具：開一台測試用伺服器、執行客戶端程式。
+
+測試用的菜單和密碼放在 tests/fixtures/，跟展示用的 data/ 分開：
+展示時新增菜品、改密碼，都不會影響測試結果。
 """
 
 import contextlib
@@ -16,6 +19,7 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXTURES = os.path.join(ROOT, 'tests', 'fixtures')
 sys.path.insert(0, ROOT)
 
 import zen_utils  # noqa: E402
@@ -29,13 +33,25 @@ logging.getLogger('server').propagate = False
 PASSWORDS = {'chef': 'chef123', 'counter': 'counter123'}
 
 
+def copy_fixtures(target_dir):
+    """把測試用的菜單和密碼複製到 target_dir。"""
+    for name in ('menu.json', 'accounts.json'):
+        shutil.copy(os.path.join(FIXTURES, name), target_dir)
+
+
 class ServerTestCase(unittest.TestCase):
-    """每個測試都開一台全新的伺服器（用暫存資料夾，不會動到真正的資料）。"""
+    """每個測試都開一台全新的伺服器（用暫存資料夾，不會動到真正的資料）。
+
+    背景執行緒如果發生沒被處理的錯誤，測試會判定失敗（不會被藏起來）。
+    """
 
     def setUp(self):
+        self.thread_errors = []
+        if hasattr(threading, 'excepthook'):        # Python 3.8 以上才有
+            self._old_hook = threading.excepthook
+            threading.excepthook = self._record_thread_error
         self.tmp = tempfile.mkdtemp()
-        for name in ('menu.json', 'accounts.json'):
-            shutil.copy(os.path.join(ROOT, 'data', name), self.tmp)
+        copy_fixtures(self.tmp)
         self.server = OrderServer(data_dir=self.tmp)
         with contextlib.redirect_stdout(io.StringIO()):
             # 埠號 0 = 讓作業系統挑一個沒人用的埠
@@ -46,11 +62,27 @@ class ServerTestCase(unittest.TestCase):
                                        args=(self.listener, 0.05), daemon=True)
         self.thread.start()
 
+    def _record_thread_error(self, args):
+        self.thread_errors.append('{}: {}'.format(args.exc_type.__name__, args.exc_value))
+
     def tearDown(self):
+        # 順序很重要：先關測試開的客戶端連線 → 停止伺服器 → 等它停好 → 才關 listener、刪資料夾
+        self.doCleanups()
+        self.stop_server()
+        deadline = time.monotonic() + 3
+        while self.server.list_connections() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if hasattr(threading, 'excepthook'):
+            threading.excepthook = self._old_hook
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        if self.thread_errors:
+            self.fail('背景執行緒發生未處理的錯誤：' + '；'.join(self.thread_errors))
+
+    def stop_server(self):
+        """照正確順序關掉測試伺服器（可以重複呼叫）。"""
         self.server.stop()
         self.thread.join(timeout=3)
         self.listener.close()
-        shutil.rmtree(self.tmp)
 
     def raw_socket(self):
         sock = socket.create_connection(self.address, timeout=5)
@@ -92,12 +124,18 @@ class ServerTestCase(unittest.TestCase):
             time.sleep(0.02)
         self.fail('等了 {} 秒條件還是沒有成立'.format(timeout))
 
-    def run_client(self, script, keyboard_input):
-        """實際執行客戶端程式，把 keyboard_input 當成使用者打的字，回傳畫面輸出。"""
+    def run_client(self, script, keyboard_input, expect_code=0):
+        """實際執行客戶端程式，把 keyboard_input 當成使用者打的字，回傳畫面輸出。
+
+        也會檢查程式的結束碼，以及畫面上沒有出現 Traceback（程式當掉的錯誤訊息）。
+        """
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
         result = subprocess.run(
             [sys.executable, os.path.join(ROOT, script),
              '127.0.0.1', '-p', str(self.address[1])],
             input=keyboard_input.encode('utf-8'),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15)
-        return result.stdout.decode('utf-8') + result.stderr.decode('utf-8')
+        output = result.stdout.decode('utf-8') + result.stderr.decode('utf-8')
+        self.assertEqual(result.returncode, expect_code, output)
+        self.assertNotIn('Traceback', output)
+        return output

@@ -10,7 +10,7 @@ import time
 import unicodedata
 
 from protocol import (ROLE_LABELS, STATUS_LABELS, MessageReader, ProtocolError,
-                      describe_items, send_message)
+                      ReadTimeout, describe_items, send_message)
 
 
 class ConnectionLost(Exception):
@@ -37,6 +37,8 @@ class ServerConnection:
         try:
             send_message(self.sock, message)
             return self.reader.read_message()
+        except ReadTimeout:
+            raise ConnectionLost('伺服器超過 {} 秒沒有回應，連線已中斷'.format(self.timeout))
         except (EOFError, OSError, ProtocolError) as e:
             raise ConnectionLost('和伺服器的連線中斷了（{}）'.format(e))
 

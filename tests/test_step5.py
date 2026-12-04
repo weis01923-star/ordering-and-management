@@ -7,6 +7,7 @@
 
 import json
 import os
+import time
 import unittest
 
 from helpers import ServerTestCase
@@ -124,15 +125,14 @@ class TestServerProgram(unittest.TestCase):
         import shutil
         import socket
         import tempfile
-        from helpers import ROOT
+        from helpers import ROOT, copy_fixtures
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         for name in os.listdir(ROOT):
             if name.endswith('.py'):
                 shutil.copy(os.path.join(ROOT, name), self.tmp)
         os.mkdir(os.path.join(self.tmp, 'data'))
-        for name in ('menu.json', 'accounts.json'):
-            shutil.copy(os.path.join(ROOT, 'data', name), os.path.join(self.tmp, 'data'))
+        copy_fixtures(os.path.join(self.tmp, 'data'))
         probe = socket.socket()
         probe.bind(('127.0.0.1', 0))
         self.port = probe.getsockname()[1]
@@ -159,6 +159,73 @@ class TestServerProgram(unittest.TestCase):
             self.assertEqual(json.load(f)[-1]['name'], '滷肉飯')
         with open(os.path.join(self.tmp, 'server.log'), encoding='utf-8') as f:
             self.assertIn('伺服器新增菜品 #6 滷肉飯 35 元', f.read())
+
+    def start_background_server(self, folder, port):
+        """在背景開一個伺服器（主控台保持開著），等它開始接受連線。"""
+        import socket
+        import subprocess
+        import sys
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(port)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+
+        def finish():
+            try:
+                proc.stdin.write(b'quit\n')
+                proc.stdin.close()
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+                proc.wait()
+        self.addCleanup(finish)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(('127.0.0.1', port), timeout=0.5).close()
+                return proc
+            except OSError:
+                time.sleep(0.1)
+        self.fail('背景伺服器沒有啟動')
+
+    def test_second_server_on_same_data_is_refused(self):
+        self.start_background_server(self.tmp, self.port)
+        import socket
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        other_port = probe.getsockname()[1]
+        probe.close()
+        import subprocess
+        import sys
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        result = subprocess.run(
+            [sys.executable, os.path.join(self.tmp, 'server.py'), '127.0.0.1', '-p', str(other_port)],
+            input=b'quit\n', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=15)
+        output = result.stdout.decode('utf-8')
+        self.assertIn('另一個伺服器正在使用', output)
+        self.assertNotIn('伺服器啟動', output)
+
+    def test_second_server_on_same_port_is_refused(self):
+        import shutil
+        import tempfile
+        self.start_background_server(self.tmp, self.port)
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        shutil.copytree(self.tmp, os.path.join(other, 'copy'),
+                        ignore=shutil.ignore_patterns('server.lock', 'server.log*', '*.tmp'))
+        output = self.run_server_in(os.path.join(other, 'copy'), 'quit\n')
+        self.assertIn('無法在', output)
+        self.assertNotIn('伺服器啟動', output)
+
+    def run_server_in(self, folder, keyboard_input):
+        import subprocess
+        import sys
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        result = subprocess.run(
+            [sys.executable, os.path.join(folder, 'server.py'), '127.0.0.1', '-p', str(self.port)],
+            input=keyboard_input.encode('utf-8'), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=env, timeout=15)
+        return result.stdout.decode('utf-8')
 
 
 if __name__ == '__main__':

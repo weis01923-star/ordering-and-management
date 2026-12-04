@@ -89,9 +89,13 @@ class ReadTimeout(Exception):
 
 
 def encode_message(obj):
-    """把 dict 轉成要送出的 bytes（JSON + 換行）。"""
+    """把 dict 轉成要送出的 bytes（JSON + 換行）。
+
+    errors='replace'：萬一內容裡有無法編碼的怪字元（例如對方故意送來的），
+    換成 ? 送出，而不是讓程式當掉。
+    """
     text = json.dumps(obj, ensure_ascii=False)
-    return text.encode(ENCODING) + DELIMITER
+    return text.encode(ENCODING, 'replace') + DELIMITER
 
 
 def decode_message(raw):
@@ -100,6 +104,9 @@ def decode_message(raw):
         obj = json.loads(raw.decode(ENCODING))
     except (UnicodeDecodeError, ValueError):
         raise ProtocolError('格式錯誤：不是合法的 JSON 訊息')
+    except RecursionError:
+        # 例如三萬層的 [[[[...，Python 解析時會超過遞迴上限
+        raise ProtocolError('格式錯誤：括號層數太多')
     if not isinstance(obj, dict):
         raise ProtocolError('格式錯誤：訊息必須是 JSON 物件 {...}')
     return obj
@@ -115,7 +122,8 @@ class MessageReader:
 
     idle_timeout：還沒收到任何資料時最多等幾秒（None = 一直等）
     message_timeout：一則訊息開始傳之後，最多幾秒要傳完（None = 不限制）
-    兩個都是 None 時完全不動 socket 本身的逾時設定（客戶端用這種）。
+    deadline：絕對期限（time.monotonic() 的時間點），不論如何都不能等超過它
+    三個都沒設定時完全不動 socket 本身的逾時設定（客戶端用這種）。
     """
 
     def __init__(self, sock, max_bytes=MAX_MESSAGE_BYTES,
@@ -125,6 +133,7 @@ class MessageReader:
         self.buffer = b''
         self.idle_timeout = idle_timeout
         self.message_timeout = message_timeout
+        self.deadline = None
         self.manage_timeouts = idle_timeout is not None or message_timeout is not None
 
     def read_message(self):
@@ -153,8 +162,8 @@ class MessageReader:
                 data = self.sock.recv(RECV_SIZE)
             except socket.timeout:
                 if self.buffer:
-                    raise ReadTimeout('一則訊息超過 {} 秒還沒傳完'.format(self.message_timeout))
-                raise ReadTimeout('閒置超過 {} 秒'.format(round(self.idle_timeout)))
+                    raise ReadTimeout('一則訊息沒有在時間內傳完')
+                raise ReadTimeout('等待逾時')
             if not data:
                 if self.buffer:
                     raise EOFError('連線在訊息傳到一半時被關閉')
@@ -164,9 +173,18 @@ class MessageReader:
             self.buffer += data
 
     def _timeout_for_next_recv(self, started):
+        """這次 recv() 最多等幾秒；已經超過期限就直接丟出 ReadTimeout。"""
+        now = time.monotonic()
+        limits = []
         if self.buffer and self.message_timeout is not None:
-            remaining = started + self.message_timeout - time.monotonic()
-            if remaining <= 0:
-                raise ReadTimeout('一則訊息超過 {} 秒還沒傳完'.format(self.message_timeout))
-            return remaining
-        return self.idle_timeout
+            limits.append(started + self.message_timeout - now)
+        elif self.idle_timeout is not None:
+            limits.append(self.idle_timeout)
+        if self.deadline is not None:
+            limits.append(self.deadline - now)
+        if not limits:
+            return None
+        remaining = min(limits)
+        if remaining <= 0:
+            raise ReadTimeout('一則訊息沒有在時間內傳完' if self.buffer else '等待逾時')
+        return remaining

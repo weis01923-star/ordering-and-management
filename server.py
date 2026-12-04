@@ -25,7 +25,7 @@ from protocol import (CHEF, COUNTER, CUSTOMER, DONE, HIDEABLE, MAX_ITEMS_PER_ORD
                       MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE, PAID, PENDING, ROLE_LABELS,
                       STATUS_LABELS, VOID, MessageReader, MessageTooLong, ProtocolError,
                       ReadTimeout, describe_items, send_message)
-from storage import load_json, save_json
+from storage import load_json, lock_data_dir, save_json
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, 'data')
@@ -170,10 +170,14 @@ class OrderServer:
                 sock, address = listener.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                if self.stopping.is_set():
+            except OSError as e:
+                # listener 已經被關掉（Windows 是 WinError 10038），或伺服器正在關閉：安靜結束
+                if self.stopping.is_set() or listener.fileno() == -1:
                     break
-                raise
+                # 其他偶發錯誤（例如對方在 accept 前就斷線）：記下來，繼續服務其他人
+                self.warn_once('accept', '接受連線時發生錯誤（已略過）：%s', e)
+                time.sleep(0.05)
+                continue
             sock.settimeout(None)
             session = self.register(sock, address)
             if session is not None:
@@ -238,11 +242,8 @@ class OrderServer:
         strikes = 0
         try:
             while True:
-                # 還沒報到的連線有時間限制；報到之後可以一直連著
-                if session['role'] is None:
-                    reader.idle_timeout = max(0.01, login_deadline - time.monotonic())
-                else:
-                    reader.idle_timeout = None
+                # 還沒報到的連線有絕對期限；報到之後可以一直連著
+                reader.deadline = login_deadline if session['role'] is None else None
 
                 try:
                     request = reader.read_message()
@@ -253,6 +254,10 @@ class OrderServer:
                                    '%s 送來格式錯誤的訊息', who(session))
                     send_message(sock, error_reply(str(e)))
                     continue
+
+                # 報到期限是硬性的：就算訊息剛好在期限後才收完，也不處理
+                if session['role'] is None and time.monotonic() > login_deadline:
+                    raise ReadTimeout('超過報到期限')
 
                 # 每秒請求上限：最近 rate_limit 個請求如果都在 1 秒內，就拒絕這一個
                 now = time.monotonic()
@@ -268,8 +273,8 @@ class OrderServer:
                 recent.append(now)
 
                 cmd = request.get('cmd')
-                if cmd not in QUIET_COMMANDS:
-                    log.info('%s 要求 %s', who(session), cmd)
+                if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
+                    log.info('%s 要求 %s', who(session), safe_text(cmd))
                 send_message(sock, self.dispatch(request, session))
 
         except CloseConnection as e:
@@ -294,6 +299,9 @@ class OrderServer:
                 log.info('已被伺服器踢出：%s', who(session))
             else:
                 log.warning('%s 連線異常：%s', who(session), e)
+        except Exception:
+            # 最後一道防線：任何沒想到的錯誤都記進 log，只關掉這條連線，伺服器照常服務
+            log.exception('%s 發生未預期的錯誤，已關閉這條連線', who(session))
         finally:
             sock.close()
             self.unregister(session)
@@ -301,8 +309,10 @@ class OrderServer:
     def dispatch(self, request, session):
         """依照 cmd 找到對應的處理函式，並檢查身分。"""
         cmd = request.get('cmd')
+        if not isinstance(cmd, str):
+            return error_reply('格式錯誤：cmd 必須是文字')
         if cmd not in self.handlers:
-            return error_reply('未知的指令：{}'.format(cmd))
+            return error_reply('未知的指令：{}'.format(safe_text(cmd)))
         handler, roles = self.handlers[cmd]
         if roles is not None and session['role'] not in roles:
             if session['role'] is None:
@@ -313,7 +323,7 @@ class OrderServer:
         except CloseConnection:
             raise
         except Exception:
-            log.exception('處理指令 %s 時發生錯誤', cmd)
+            log.exception('處理指令 %s 時發生錯誤', safe_text(cmd))
             return error_reply('伺服器內部錯誤')
 
     # ================= 客戶端指令 =================
@@ -595,6 +605,43 @@ class OrderServer:
         return True
 
 
+def safe_text(value, limit=30):
+    """把對方送來的內容變成「可以安全放進 log 和回覆」的短文字。
+
+    一般的指令名稱原樣顯示；含換行、控制字元或怪字元的，改用跳脫後的寫法，
+    避免有人在指令名稱裡塞換行，偽造出一行假的 log。
+    """
+    if isinstance(value, str) and value.isprintable() and len(value) <= limit:
+        try:
+            value.encode('utf-8')
+            return value
+        except UnicodeEncodeError:
+            pass
+    return ascii(value)[:limit + 10]
+
+
+def create_listener(address):
+    """建立伺服器 socket（課本 zen_utils.create_srv_socket 的改良版）。
+
+    課本用 SO_REUSEADDR；在 Windows 上它允許「兩個伺服器同時佔用同一個埠號」，
+    客戶端會被分到不同伺服器、訂單互相覆蓋。所以 Windows 改用 SO_EXCLUSIVEADDRUSE
+    （同一個埠號只能有一個），其他系統沿用課本的設定。
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        listener.bind(address)
+        listener.listen(64)
+    except OSError:
+        listener.close()
+        raise
+    print('Listening at {}'.format(address))
+    return listener
+
+
 def check_dish_name(name):
     name = name.strip()
     if not 1 <= len(name) <= 20:
@@ -648,14 +695,22 @@ def main():
     address = zen_utils.parse_command_line('點餐與管理系統 — 伺服器')
     switch = setup_logging()
     try:
+        data_lock = lock_data_dir(DATA_DIR)   # 同一份資料只能開一個伺服器
+    except RuntimeError as e:
+        log.error('%s', e)
+        return
+    try:
         server = OrderServer()
     except (OSError, ValueError) as e:
         log.error('讀取資料失敗：%s', e)
+        data_lock.close()
         return
     try:
-        listener = zen_utils.create_srv_socket(address)
+        listener = create_listener(address)
     except OSError as e:
-        log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用）', address[0], address[1], e)
+        log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用，或已經有一個伺服器開著）',
+                  address[0], address[1], e)
+        data_lock.close()
         return
 
     accept_thread = threading.Thread(target=server.serve_forever, args=(listener,), daemon=True)
@@ -675,6 +730,9 @@ def main():
         server.stop()
         accept_thread.join(timeout=2)
         listener.close()
+        with server.lock:    # 等正在存檔的動作做完再結束
+            pass
+        data_lock.close()
 
 
 if __name__ == '__main__':

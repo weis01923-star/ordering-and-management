@@ -99,10 +99,8 @@ class TestCustomerProgram(ServerTestCase):
         self.assertIn('已離開', output)
 
     def test_customer_without_server(self):
-        self.listener.close()   # 伺服器關掉
-        self.server.stop()
-        self.thread.join(timeout=3)
-        output = self.run_client('customer_client.py', '')
+        self.stop_server()   # 伺服器關掉
+        output = self.run_client('customer_client.py', '', expect_code=1)
         self.assertIn('連不上伺服器', output)
 
 
