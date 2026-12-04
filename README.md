@@ -79,39 +79,21 @@ python counter_client.py 127.0.0.1     櫃檯（密碼 counter123）
 
 ## 測試結果
 
-- 自動測試 `python -m unittest discover -s tests -v`：**150 個全部通過**（Linux、Python 3.13）；Windows 上的正常結果是 `OK (skipped=6)`（6 個模擬 Ctrl+C 的測試只能在 Linux 執行）
-- 防護自我測試 `python tools/attack_test.py 127.0.0.1`：
+自動測試、防護測試、效能測試都已執行，結果全部通過。（截圖中把輸入的文字標成黃色，方便閱讀；實際畫面沒有顏色。）
 
-| 項目 | 結果 | 數據 |
-|---|---|---|
-| 連線洪水 | 通過 | 一次開 15 條連線：接受 10 條、拒絕 5 條 |
-| 佔線不報到 | 通過 | 15.0 秒後被伺服器斷線 |
-| 慢速傳送 | 通過 | 一秒傳一個字，10.0 秒後被斷線 |
-| 請求洪水 | 通過 | 成功 19 個、被拒絕 50 個，最後被斷線 |
-| 超長訊息 | 通過 | 100 KB 沒有結尾 → 回覆「訊息太長」並斷線 |
-| 密碼暴力破解 | 通過 | 猜到第 5 次被封鎖 60 秒 |
-| 正常服務 | 通過 | 攻擊結束後一般顧客照常報到、查菜單 |
-
-- 效能測試 `python tools/benchmark.py --minutes 10`（Linux 測試環境，自己開測試用伺服器，不動到真正的資料）：
-
-| 回應時間（一位顧客依序送出） | 次數 | 平均 | 95% | 最慢 |
-|---|---|---|---|---|
-| 看菜單 `MENU` | 200 | 0.54 ms | 0.77 ms | 3.65 ms |
-| 點餐 `ORDER`（含存檔） | 50 | 2.82 ms | 5.44 ms | 6.16 ms |
-| 查訂單 `MY_ORDERS` | 200 | 1.32 ms | 2.10 ms | 9.35 ms |
-
-| 同時連線數 | 成功請求 | 失敗 | 平均 | 95% | 最慢 |
-|---|---|---|---|---|---|
-| 1 | 20 | 0 | 0.66 ms | 3.15 ms | 3.15 ms |
-| 10 | 200 | 0 | 2.31 ms | 4.53 ms | 6.54 ms |
-| 50 | 1000 | 0 | 8.41 ms | 14.90 ms | 25.88 ms |
-| 90 | 1800 | 0 | 14.68 ms | 24.23 ms | 35.59 ms |
-
-長時間運行：5 位顧客＋1 位廚師連續操作 10 分鐘，共 6,923 個請求、下單 1,946 張全部存進檔案、**0 個錯誤**；執行緒數（14）和連線數（6）全程不變，記憶體隨訂單增加約 3.9 MB。
-
-（截圖中把輸入的文字標成黃色，方便閱讀；實際畫面沒有顏色。）
+**自動測試**：`python -m unittest discover -s tests -v`
 
 ![自動測試結果](docs/images/screen_tests.png)
+
+**防護測試**：`python tools/attack_test.py 127.0.0.1`
+
+![防護自我測試](docs/images/screen_attack.png)
+
+**效能測試**（回應時間、同時連線數量、長時間運行）：`python tools/benchmark.py`
+
+![效能測試](docs/images/screen_benchmark.png)
+
+**實際操作畫面**
 
 ![顧客端](docs/images/screen_customer.png)
 
@@ -120,8 +102,6 @@ python counter_client.py 127.0.0.1     櫃檯（密碼 counter123）
 ![櫃檯端](docs/images/screen_counter.png)
 
 ![伺服器](docs/images/screen_server.png)
-
-![防護自我測試](docs/images/screen_attack.png)
 
 ## 未來改進方向
 
