@@ -17,6 +17,7 @@ import json
 import logging
 import logging.handlers
 import os
+import signal
 import socket
 import sys
 import threading
@@ -25,8 +26,8 @@ import time
 import zen_utils
 from protocol import (CHEF, COUNTER, CUSTOMER, DONE, HIDEABLE, MAX_ITEMS_PER_ORDER,
                       MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE, PAID, PENDING, ROLE_LABELS,
-                      STATUS_LABELS, VOID, MessageReader, MessageTooLong, ProtocolError,
-                      ReadTimeout, describe_items, send_message)
+                      STATUS_LABELS, VOID, MessageReader, MessageTooLong, NothingYet,
+                      ProtocolError, ReadTimeout, describe_items, send_message)
 from storage import load_json, lock_data_dir, save_json
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +46,8 @@ SEND_TIMEOUT = 10              # 回覆對方時最多等幾秒（對方一直�
 MAX_LOGIN_FAILURES = 5         # 同一台電腦、同一個角色，密碼連續錯幾次就封鎖
 LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
 LOG_MAX_BYTES = 1024 * 1024    # server.log 超過 1 MB 就換新檔（保留 3 份舊的）
+IDLE_POLL = 0.5                # 等訊息的連線每幾秒醒來一次，看看要不要關閉、有沒有被踢
+SHUTDOWN_TIMEOUT = 30          # 關閉時最多等正在處理的操作幾秒
 
 # 只是查詢、不會改資料的指令；廚師和櫃檯自動刷新時會一直送，不寫進 log 避免洗版
 QUIET_COMMANDS = {'MENU', 'MY_ORDERS', 'LIST_ORDERS'}
@@ -251,6 +254,9 @@ class OrderServer:
 
         self.connections = {}                      # 連線編號 → {'sock', 'session'}
         self.workers = set()                       # 正在服務客戶端的執行緒（關閉時要等它們結束）
+        self.busy = 0                              # 正在處理中的請求數（關閉時要等它歸零）
+        self.conn_changed = threading.Condition(self.conn_lock)
+        self.idle_poll = IDLE_POLL
         self.ip_counts = collections.Counter()     # IP → 目前幾條連線
         self.next_conn_id = 1
         self.login_failures = {}                   # (IP, 角色) → {count, last, locked_until}
@@ -293,42 +299,66 @@ class OrderServer:
                 self.warn_once('accept', '接受連線時發生錯誤（已略過）：%s', e)
                 time.sleep(0.05)
                 continue
+            accepted_at = time.monotonic()      # 報到期限從這一刻開始算
             sock.settimeout(None)
-            session = self.register(sock, address)
+            session = self.register(sock, address, accepted_at)
             if session is not None:
-                thread = threading.Thread(target=self.handle_conversation,
-                                          args=(sock, session), daemon=True)
-                with self.conn_lock:
-                    self.workers.add(thread)
+                self.start_worker(sock, session)
+
+    def start_worker(self, sock, session):
+        """替一條連線開工作執行緒。先啟動再登記（同一把鎖裡），關閉流程看到的都是已經在跑的。"""
+        thread = threading.Thread(target=self.handle_conversation,
+                                  args=(sock, session), daemon=True)
+        try:
+            with self.conn_lock:
                 thread.start()
+                self.workers.add(thread)
+        except RuntimeError as e:          # 例如系統資源不足，開不了新的執行緒
+            self.warn_once('thread', '無法替新連線開執行緒（已關閉這條連線）：%s', e)
+            sock.close()
+            self.unregister(session)
 
     def stop(self):
         """不再接受新連線，也不再處理新的請求（正在處理的會做完）。"""
         self.stopping.set()
 
-    def shutdown(self, timeout=5):
-        """好好地關閉伺服器：停止接新請求 → 叫醒閒置的連線 → 等正在處理的做完。
+    def shutdown(self, timeout=SHUTDOWN_TIMEOUT):
+        """好好地關閉伺服器：停止接新請求 → 等正在處理的操作做完 → 等連線都結束。
 
-        所有服務客戶端的執行緒都結束了回傳 True；超過 timeout 秒還有沒結束的回傳 False。
-        呼叫的人要等這一步完成，才可以放開資料夾鎖，避免關到一半還有人寫入訂單檔。
+        - 正在處理的請求不會被切斷，結果會照常送回客戶端
+        - 等訊息的連線最多 idle_poll 秒內會自己發現要關閉而結束
+        回傳 True：正在處理的操作都做完了，可以放心放開資料夾鎖。
+        回傳 False：超過 timeout 秒還有操作沒做完（這時不可以放開資料夾鎖）。
         """
         self.stop()
-        with self.conn_lock:
-            entries = list(self.connections.values())
-            workers = list(self.workers)
-        for entry in entries:
-            entry['session']['closing'] = True
-            try:
-                entry['sock'].shutdown(socket.SHUT_RDWR)   # 讓等著收資料的 recv() 馬上結束
-            except OSError:
-                pass
         deadline = time.monotonic() + timeout
+        next_report = time.monotonic() + 5
+        with self.conn_lock:
+            while self.busy:
+                now = time.monotonic()
+                if now >= deadline:
+                    log.error('還有 %d 個操作超過 %s 秒沒有完成', self.busy, timeout)
+                    return False
+                if now >= next_report:
+                    log.warning('還有 %d 個操作正在處理，等它們完成…', self.busy)
+                    next_report = now + 5
+                self.conn_changed.wait(min(1.0, deadline - now))
+            workers = list(self.workers)
+        # 沒有正在處理的操作了；閒置的連線很快會自己結束，稍微等一下讓 log 完整
+        wait_until = time.monotonic() + self.idle_poll * 4 + 0.5
         for worker in workers:
-            worker.join(max(0, deadline - time.monotonic()))
-        return not any(worker.is_alive() for worker in workers)
+            worker.join(max(0, wait_until - time.monotonic()))
+        return True
 
-    def register(self, sock, address):
+    def alive_workers(self):
+        """還在執行的工作執行緒數量（測試用）。"""
+        with self.conn_lock:
+            return sum(1 for worker in self.workers if worker.is_alive())
+
+    def register(self, sock, address, accepted_at=None):
         """登記新連線。超過連線上限就回覆原因並關掉，回傳 None。"""
+        if accepted_at is None:
+            accepted_at = time.monotonic()
         ip = address[0]
         with self.conn_lock:
             if len(self.connections) >= self.max_connections:
@@ -340,7 +370,7 @@ class OrderServer:
                 session = {'id': self.next_conn_id, 'address': address,
                            'role': None, 'table': None,
                            'since': time.strftime('%H:%M:%S'), 'kicked': False,
-                           'accepted_at': time.monotonic()}   # 報到期限從這一刻開始算
+                           'accepted_at': accepted_at}   # 報到期限從接受連線那一刻開始算
                 self.next_conn_id += 1
                 self.connections[session['id']] = {'sock': sock, 'session': session}
                 self.ip_counts[ip] += 1
@@ -391,16 +421,22 @@ class OrderServer:
     def handle_conversation(self, sock, session):
         """和一個客戶端一問一答，直到對方離線或被斷線。"""
         reader = MessageReader(sock, message_timeout=self.message_timeout)
+        reader.poll_interval = self.idle_poll
         login_deadline = session['accepted_at'] + self.login_timeout
         limiter = RateLimiter(self.rate_limit, self.rate_limit_strikes, self.strike_window)
         try:
             while True:
+                # 伺服器要關閉、或這條連線被踢了：結束（每 idle_poll 秒至少檢查一次）
+                if self.stopping.is_set() or session['kicked']:
+                    break
                 # 還沒報到的連線有絕對期限；報到之後可以一直連著
                 reader.deadline = login_deadline if session['role'] is None else None
 
                 request, problem = None, None
                 try:
                     request = reader.read_message()
+                except NothingYet:
+                    continue               # 還沒有新訊息，回到開頭檢查要不要關閉
                 except MessageTooLong as e:
                     raise CloseConnection(error_reply('訊息太長，連線已關閉（{}）'.format(e)))
                 except ProtocolError as e:
@@ -426,15 +462,30 @@ class OrderServer:
                     self.send(sock, error_reply(problem))
                     continue
 
-                # 伺服器正在關閉：不再處理新的請求，告訴對方後結束這條連線
-                if self.stopping.is_set():
+                # 「檢查要不要關閉」和「登記正在處理」放在同一把鎖裡：
+                # 關閉流程不會在這兩件事之間誤以為已經沒有人在處理
+                with self.conn_lock:
+                    closing = self.stopping.is_set()
+                    if not closing:
+                        self.busy += 1
+                if closing:
+                    # 伺服器正在關閉：不再處理新的請求，告訴對方後結束這條連線
                     self.send(sock, error_reply('伺服器正在關閉，這次的操作沒有執行'))
                     break
+                try:
+                    cmd = request.get('cmd')
+                    if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
+                        log.info('%s 要求 %s', who(session), safe_text(cmd))
+                    self.send(sock, self.dispatch(request, session))
+                finally:
+                    with self.conn_lock:
+                        self.busy -= 1
+                        self.conn_changed.notify_all()
 
-                cmd = request.get('cmd')
-                if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
-                    log.info('%s 要求 %s', who(session), safe_text(cmd))
-                self.send(sock, self.dispatch(request, session))
+            if session['kicked']:
+                log.info('已被伺服器踢出：%s', who(session))
+            elif self.stopping.is_set():
+                log.info('伺服器關閉，已中斷：%s', who(session))
 
         except CloseConnection as e:
             log.warning('%s 被強制斷線：%s', who(session), e)
@@ -449,16 +500,12 @@ class OrderServer:
             else:
                 log.warning('%s 已斷線：%s', who(session), e)
         except EOFError:
-            if session.get('closing'):
-                log.info('伺服器關閉，已中斷：%s', who(session))
-            elif session['kicked']:
+            if session['kicked']:
                 log.info('已被伺服器踢出：%s', who(session))
             else:
                 log.info('已離線：%s', who(session))
         except OSError as e:
-            if session.get('closing'):
-                log.info('伺服器關閉，已中斷：%s', who(session))
-            elif session['kicked']:
+            if session['kicked']:
                 log.info('已被伺服器踢出：%s', who(session))
             else:
                 log.warning('%s 連線異常：%s', who(session), e)
@@ -909,7 +956,13 @@ def main():
             log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用，或已經有一個伺服器開著）',
                       address[0], address[1], e)
             return 1
-        run_server(server, listener, switch, ServerConsole)
+        if not run_server(server, listener, switch, ServerConsole):
+            # 還有操作卡住沒做完：為了保護資料，不放開資料夾鎖，直接結束程式。
+            # 程式完全結束後作業系統才會釋放鎖，所以不會有另一個伺服器同時寫入；
+            # 存檔是「先寫暫存檔再替換」，就算被中斷，訂單檔也不會只剩半份。
+            log.error('為了保護資料，不放開資料夾鎖，直接結束程式')
+            logging.shutdown()
+            os._exit(1)
         return 0
     finally:
         data_lock.close()          # 最後才放開資料夾鎖
@@ -931,11 +984,16 @@ def run_server(server, listener, switch, console_class):
     except KeyboardInterrupt:
         log.info('伺服器關閉（Ctrl+C）')
     finally:
+        if threading.current_thread() is threading.main_thread():
+            # 關閉途中再按 Ctrl+C 不會跳過等待，只提醒正在關閉
+            signal.signal(signal.SIGINT, lambda signum, frame: print('正在關閉，請稍候…'))
         server.stop()                      # 1. 不再接受新連線、新請求
         accept_thread.join(timeout=2)
+        if accept_thread.is_alive():
+            log.warning('接受連線的執行緒沒有在 2 秒內結束')
         listener.close()
-        if not server.shutdown(timeout=5):  # 2. 等正在處理的做完、所有連線結束
-            log.warning('有連線沒有在 5 秒內結束，強制關閉')
+        finished = server.shutdown()       # 2. 等正在處理的操作做完、連線都結束
+    return finished
 
 
 if __name__ == '__main__':

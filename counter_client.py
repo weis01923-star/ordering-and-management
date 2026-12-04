@@ -12,8 +12,9 @@
 import time
 
 import zen_utils
-from client_base import (ConnectionLost, ask_order_id, ask_yes_no, connect_or_exit,
-                         fetch_orders, print_orders, remind_ctrl_c, staff_login, watch)
+from client_base import (ConnectionLost, ask_order_id, ask_yes_no, change_request,
+                         connect_or_exit, fetch_orders, print_orders, remind_ctrl_c,
+                         staff_login, watch)
 from protocol import COUNTER, DONE, PENDING, describe_items
 
 OPTIONS = """
@@ -76,11 +77,9 @@ class CounterScreen:
         if not ask_yes_no('確定收款結帳？(y/n)> '):
             print('已取消')
             return
-        reply = self.conn.request('PAY', id=order_id)
-        if reply.get('ok'):
-            print('訂單 #{} 已結帳，收款 {} 元'.format(order_id, reply['order']['total']))
-        else:
-            print('失敗：{}'.format(reply.get('error')))
+        change_request(self.conn, 'PAY', lambda reply: print(
+            '訂單 #{} 已結帳，收款 {} 元'.format(order_id, reply['order']['total'])
+            if reply.get('ok') else '失敗：{}'.format(reply.get('error'))), id=order_id)
 
     def void(self):
         order_id = ask_order_id('要作廢的訂單編號（0 = 取消）> ')
@@ -96,21 +95,17 @@ class CounterScreen:
         if not ask_yes_no('確定作廢？(y/n)> '):
             print('已取消')
             return
-        reply = self.conn.request('VOID', id=order_id)
-        if reply.get('ok'):
-            print('訂單 #{} 已作廢'.format(order_id))
-        else:
-            print('失敗：{}'.format(reply.get('error')))
+        change_request(self.conn, 'VOID', lambda reply: print(
+            '訂單 #{} 已作廢'.format(order_id)
+            if reply.get('ok') else '失敗：{}'.format(reply.get('error'))), id=order_id)
 
     def hide(self):
         order_id = ask_order_id('要從畫面刪除的訂單編號（0 = 取消）> ')
         if order_id == 0:
             return
-        reply = self.conn.request('HIDE', id=order_id)
-        if reply.get('ok'):
-            print('已從你的畫面刪除訂單 #{}（伺服器紀錄仍保留）'.format(order_id))
-        else:
-            print('失敗：{}'.format(reply.get('error')))
+        change_request(self.conn, 'HIDE', lambda reply: print(
+            '已從你的畫面刪除訂單 #{}（伺服器紀錄仍保留）'.format(order_id)
+            if reply.get('ok') else '失敗：{}'.format(reply.get('error'))), id=order_id)
 
     def refresh(self):
         """自動刷新的每一輪：畫面有變化才重新印。"""

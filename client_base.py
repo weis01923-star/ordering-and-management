@@ -122,6 +122,24 @@ class ServerConnection:
         self.sock.close()
 
 
+def change_request(conn, cmd, show_result, **fields):
+    """送出會改資料的請求（點餐、結帳、作廢、標記完成、刪除），並用 show_result 把結果印出來。
+
+    從「送出」到「結果印在畫面上」這整段，Ctrl+C 都先記下來、不打斷：
+    伺服器已經做了的事，一定要讓使用者看到，免得以為沒成功又做一次。
+    結束後：伺服器有做 → 回到選單時提醒；伺服器沒做（被拒絕）→ 當作取消。
+    """
+    with capture_ctrl_c() as ctrl_c:
+        reply = conn.request(cmd, **fields)
+        show_result(reply)
+    if ctrl_c.pressed:
+        if reply.get('ok'):
+            conn.ctrl_c_pending = True
+        else:
+            raise KeyboardInterrupt
+    return reply
+
+
 def remind_ctrl_c(conn):
     """回到選單時，如果剛才的操作途中有按 Ctrl+C，告訴使用者操作其實已經完成。"""
     if conn.ctrl_c_pending:

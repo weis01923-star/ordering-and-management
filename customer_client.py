@@ -11,8 +11,8 @@
 """
 
 import zen_utils
-from client_base import (ConnectionLost, ask_int, ask_yes_no, connect_or_exit,
-                         print_table, remind_ctrl_c)
+from client_base import (ConnectionLost, ask_int, ask_yes_no, change_request,
+                         connect_or_exit, print_table, remind_ctrl_c)
 from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
                       STATUS_LABELS, describe_items)
 
@@ -101,6 +101,18 @@ def show_details(cart, dishes):
     print('總金額：{} 元'.format(total))
 
 
+def show_order_result(reply):
+    """印出送單的結果。"""
+    if reply.get('ok'):
+        order = reply['order']
+        print('點餐成功！訂單編號 #{}，金額 {} 元，狀態：{}'.format(
+            order['id'], order['total'], STATUS_LABELS.get(order['status'], order['status'])))
+    elif reply.get('menu_changed'):
+        print('\n{}'.format(reply.get('error')))
+    else:
+        print('點餐失敗：{}'.format(reply.get('error')))
+
+
 def place_order(conn):
     menu = fetch_menu(conn)
     if menu is None:
@@ -125,22 +137,15 @@ def place_order(conn):
                   'name': dishes[dish_id]['name'], 'price': dishes[dish_id]['price']}
                  for dish_id, qty in cart.items()]
         try:
-            reply = conn.request('ORDER', items=items)
+            reply = change_request(conn, 'ORDER', show_order_result, items=items)
         except ConnectionLost as e:
             raise ConnectionLost(
                 '{}\n注意：剛才的訂單不確定有沒有成立。請重新開啟程式，'
                 '先選「3. 查我的訂單」確認，不要直接再點一次。'.format(e))
-        if reply.get('ok'):
-            order = reply['order']
-            print('點餐成功！訂單編號 #{}，金額 {} 元，狀態：{}'.format(
-                order['id'], order['total'], STATUS_LABELS.get(order['status'], order['status'])))
-            return
-        if not reply.get('menu_changed'):
-            print('點餐失敗：{}'.format(reply.get('error')))
+        if reply.get('ok') or not reply.get('menu_changed'):
             return
 
         # 菜單在顧客確認的時候被改了：拿最新菜單，重新顯示明細再問一次
-        print('\n{}'.format(reply.get('error')))
         old_names = {dish_id: dishes[dish_id]['name'] for dish_id in cart}
         menu = fetch_menu(conn)
         if menu is None:

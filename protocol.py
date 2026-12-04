@@ -92,6 +92,10 @@ class ReadTimeout(Exception):
     """等太久：閒置超過時間，或一則訊息沒有在時間內傳完。"""
 
 
+class NothingYet(Exception):
+    """定期醒來看看（poll_interval）時還沒有新訊息。不是錯誤，可以再繼續等。"""
+
+
 def encode_message(obj):
     """把 dict 轉成要送出的 bytes（JSON + 換行）。
 
@@ -127,7 +131,10 @@ class MessageReader:
     idle_timeout：還沒收到任何資料時最多等幾秒（None = 一直等）
     message_timeout：一則訊息開始傳之後，最多幾秒要傳完（None = 不限制）
     deadline：絕對期限（time.monotonic() 的時間點），不論如何都不能等超過它
-    三個都沒設定時完全不動 socket 本身的逾時設定（客戶端用這種）。
+    poll_interval：還沒收到任何資料時，每隔幾秒醒來一次（丟出 NothingYet），
+        讓伺服器可以檢查「要不要關閉、有沒有被踢」。在 Windows 上，從別的執行緒
+        沒辦法可靠地叫醒正在 recv() 的執行緒，所以用這種「定期醒來」的方式。
+    都沒設定時完全不動 socket 本身的逾時設定（客戶端用這種）。
     """
 
     def __init__(self, sock, max_bytes=MAX_MESSAGE_BYTES,
@@ -138,6 +145,7 @@ class MessageReader:
         self.idle_timeout = idle_timeout
         self.message_timeout = message_timeout
         self.deadline = None
+        self.poll_interval = None
         self.manage_timeouts = idle_timeout is not None or message_timeout is not None
 
     def read_message(self):
@@ -160,11 +168,15 @@ class MessageReader:
             if len(self.buffer) > self.max_bytes:
                 raise MessageTooLong('訊息超過 {} bytes'.format(self.max_bytes))
 
+            just_polling = False
             if self.manage_timeouts:
-                self.sock.settimeout(self._timeout_for_next_recv(started))
+                timeout, just_polling = self._timeout_for_next_recv(started)
+                self.sock.settimeout(timeout)
             try:
                 data = self.sock.recv(RECV_SIZE)
             except socket.timeout:
+                if just_polling and not self.buffer:
+                    raise NothingYet()
                 if self.buffer:
                     raise ReadTimeout('一則訊息沒有在時間內傳完')
                 raise ReadTimeout('等待逾時')
@@ -177,18 +189,25 @@ class MessageReader:
             self.buffer += data
 
     def _timeout_for_next_recv(self, started):
-        """這次 recv() 最多等幾秒；已經超過期限就直接丟出 ReadTimeout。"""
+        """這次 recv() 最多等幾秒，以及「時間到」是不是只是定期醒來看看。
+
+        已經超過期限就直接丟出 ReadTimeout。
+        """
         now = time.monotonic()
-        limits = []
-        if self.buffer and self.message_timeout is not None:
-            limits.append(started + self.message_timeout - now)
-        elif self.idle_timeout is not None:
-            limits.append(self.idle_timeout)
+        limits = []           # (秒數, 是不是只是定期醒來)
+        if self.buffer:
+            if self.message_timeout is not None:
+                limits.append((started + self.message_timeout - now, False))
+        else:
+            if self.idle_timeout is not None:
+                limits.append((self.idle_timeout, False))
+            if self.poll_interval is not None:
+                limits.append((self.poll_interval, True))
         if self.deadline is not None:
-            limits.append(self.deadline - now)
+            limits.append((self.deadline - now, False))
         if not limits:
-            return None
-        remaining = min(limits)
+            return None, False
+        remaining, just_polling = min(limits)
         if remaining <= 0:
             raise ReadTimeout('一則訊息沒有在時間內傳完' if self.buffer else '等待逾時')
-        return remaining
+        return remaining, just_polling

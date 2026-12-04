@@ -688,6 +688,28 @@ class TestCtrlCKeepsResults(ServerTestCase):
         self.assertTrue(reply['ok'])
         self.assertTrue(counter.ctrl_c_pending)
 
+    def test_ctrl_c_right_before_result_is_printed(self):
+        """伺服器回覆成功之後、「點餐成功」還沒印出來的那一瞬間按 Ctrl+C，也要照樣顯示結果。"""
+        conn = self.connect_customer(3)
+        main_id = threading.main_thread().ident
+        printed = []
+        pressed = []
+
+        def print_but_press_ctrl_c_first(*args, **kwargs):
+            text = ' '.join(str(a) for a in args)
+            if '點餐成功' in text and not pressed:
+                pressed.append(True)
+                signal.pthread_kill(main_id, signal.SIGINT)   # 就在印出來之前按下
+                time.sleep(0.05)
+            printed.append(text)
+
+        with keyboard('1', '1', '0', 'y'), \
+                mock.patch('builtins.print', print_but_press_ctrl_c_first):
+            self.run_without_interrupt(lambda: customer_client.place_order(conn))
+        self.assertTrue(pressed)                           # 確實有在那一瞬間按下
+        self.assertTrue(any('點餐成功' in line for line in printed))
+        self.assertTrue(conn.ctrl_c_pending)
+
     def test_rejected_change_during_ctrl_c_is_cancelled(self):
         order_id = self.place_order()                    # 還沒做好，結帳會被拒絕
         counter = self.connect_staff('counter')
@@ -704,9 +726,12 @@ class TestGracefulShutdown(ServerTestCase):
     def test_request_after_stop_is_refused(self):
         conn = self.connect_customer(3)
         self.server.stop()
-        reply = conn.request('ORDER', items=[{'id': 1, 'qty': 1}])
-        self.assertFalse(reply['ok'])
-        self.assertIn('正在關閉', reply['error'])
+        try:
+            reply = conn.request('ORDER', items=[{'id': 1, 'qty': 1}])
+            self.assertFalse(reply['ok'])
+            self.assertIn('正在關閉', reply['error'])
+        except ConnectionLost:
+            pass        # 閒置的連線已經自己發現要關閉而結束，也算拒絕
         self.assertEqual(self.server.orders_snapshot()['orders'], [])
 
     def test_shutdown_waits_for_order_in_progress(self):
@@ -826,6 +851,58 @@ class TestWarningCleanup(ServerTestCase):
                 self.server.last_warning['reject-10.0.{}.{}'.format(n // 250, n % 250)] = old
         self.server.warn_once('test', '測試')
         self.assertLess(len(self.server.last_warning), 10)
+
+
+
+# ---------------- 第 8 批：Codex 第三輪（關閉流程） ----------------
+
+class TestWakeUpWithoutSocketTricks(ServerTestCase):
+    """Windows 上從別的執行緒叫不醒正在等訊息的連線；改成每 0.5 秒自己醒來檢查。
+
+    這裡完全不碰 socket，只設定旗標，模擬「叫不醒」的情況。
+    """
+
+    def test_kicked_connection_ends_by_itself(self):
+        self.connect_customer(3)
+        session = self.server.list_connections()[0]
+        with self.server.conn_lock:
+            self.server.connections[session['id']]['session']['kicked'] = True
+        self.wait_until(lambda: self.server.list_connections() == [], timeout=2)
+
+    def test_shutdown_is_quick_with_idle_connections(self):
+        self.connect_customer(3)
+        self.connect_staff('chef')
+        start = time.monotonic()
+        self.assertTrue(self.server.shutdown(timeout=5))
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertEqual(self.server.alive_workers(), 0)
+
+
+class TestShutdownWithBusyWork(ServerTestCase):
+
+    def test_reply_of_order_in_progress_still_arrives(self):
+        """關閉時正在處理的訂單：不切斷連線，顧客照樣收到「成功」的回覆。"""
+        conn = self.connect_customer(3)
+        slow_down(self.server, 'ORDER', 0.5)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(
+            conn.request('ORDER', items=[{'id': 1, 'qty': 1}])))
+        worker.start()
+        time.sleep(0.15)
+        self.assertTrue(self.server.shutdown(timeout=5))
+        worker.join(timeout=3)
+        self.assertTrue(results and results[0]['ok'], results)
+
+    def test_stuck_operation_makes_shutdown_report_failure(self):
+        """操作卡住超過期限：shutdown 回報失敗，呼叫的人就知道不能放開資料夾鎖。"""
+        conn = self.connect_customer(3)
+        slow_down(self.server, 'ORDER', 1.5)
+        worker = threading.Thread(target=lambda: conn.request('ORDER', items=[{'id': 1, 'qty': 1}]))
+        worker.start()
+        time.sleep(0.15)
+        self.assertFalse(self.server.shutdown(timeout=0.3))
+        worker.join(timeout=3)
+        self.assertTrue(self.server.shutdown(timeout=3))    # 做完之後就可以了
 
 
 if __name__ == '__main__':
