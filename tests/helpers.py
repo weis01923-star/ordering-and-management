@@ -4,6 +4,7 @@
 
 import contextlib
 import io
+import logging
 import os
 import shutil
 import socket
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,13 +22,20 @@ import zen_utils  # noqa: E402
 from client_base import ServerConnection  # noqa: E402
 from server import OrderServer  # noqa: E402
 
+# 測試時不要把伺服器的 log 印到畫面上（測試會故意製造錯誤，印出來會讓人以為壞了）
+logging.getLogger('server').addHandler(logging.NullHandler())
+logging.getLogger('server').propagate = False
+
+PASSWORDS = {'chef': 'chef123', 'counter': 'counter123'}
+
 
 class ServerTestCase(unittest.TestCase):
     """每個測試都開一台全新的伺服器（用暫存資料夾，不會動到真正的資料）。"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        shutil.copy(os.path.join(ROOT, 'data', 'menu.json'), self.tmp)
+        for name in ('menu.json', 'accounts.json'):
+            shutil.copy(os.path.join(ROOT, 'data', name), self.tmp)
         self.server = OrderServer(data_dir=self.tmp)
         with contextlib.redirect_stdout(io.StringIO()):
             # 埠號 0 = 讓作業系統挑一個沒人用的埠
@@ -59,6 +68,29 @@ class ServerTestCase(unittest.TestCase):
         reply = conn.request('HELLO', role='customer', table=table)
         self.assertTrue(reply['ok'], reply)
         return conn
+
+    def connect_staff(self, role):
+        """連線並以廚師或櫃檯身分登入。"""
+        conn = self.connect()
+        reply = conn.request('HELLO', role=role, password=PASSWORDS[role])
+        self.assertTrue(reply['ok'], reply)
+        return conn
+
+    def place_order(self, table=3, items=None):
+        """以顧客身分點一張單，回傳訂單編號。"""
+        conn = self.connect_customer(table)
+        reply = conn.request('ORDER', items=items or [{'id': 1, 'qty': 1}])
+        self.assertTrue(reply['ok'], reply)
+        return reply['order']['id']
+
+    def wait_until(self, condition, timeout=3):
+        """等到 condition() 成立為止（伺服器在另一條執行緒處理，需要一點時間）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.02)
+        self.fail('等了 {} 秒條件還是沒有成立'.format(timeout))
 
     def run_client(self, script, keyboard_input):
         """實際執行客戶端程式，把 keyboard_input 當成使用者打的字，回傳畫面輸出。"""

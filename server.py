@@ -6,12 +6,13 @@
     python server.py 0.0.0.0            讓同一個網路的其他電腦也能連
     python server.py 0.0.0.0 -p 1060    指定埠號（預設 1060）
 
-按 Ctrl+C 關閉伺服器。
-
-目前完成：步驟 1（查看菜單）、步驟 2（顧客報桌號、點餐、查訂單）。
+啟動後可以直接在伺服器視窗打管理指令（輸入 help 看說明）。
+輸入 quit 或按 Ctrl+C 關閉伺服器。
 """
 
+import collections
 import copy
+import hmac
 import json
 import logging
 import os
@@ -20,16 +21,38 @@ import threading
 import time
 
 import zen_utils
-from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
-                      PENDING, STATUS_LABELS, MessageReader, MessageTooLong,
-                      ProtocolError, describe_items, send_message)
+from protocol import (CHEF, COUNTER, CUSTOMER, DONE, HIDEABLE, MAX_ITEMS_PER_ORDER,
+                      MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE, PAID, PENDING, ROLE_LABELS,
+                      STATUS_LABELS, VOID, MessageReader, MessageTooLong, ProtocolError,
+                      ReadTimeout, describe_items, send_message)
 from storage import load_json, save_json
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 LOG_FILE = os.path.join(BASE_DIR, 'server.log')
 
+# ---------- 防護設定（應用層） ----------
+MAX_CONNECTIONS = 100          # 整台伺服器最多同時幾條連線
+MAX_CONNECTIONS_PER_IP = 10    # 同一個 IP 最多同時幾條連線
+LOGIN_TIMEOUT = 15             # 連上後幾秒內沒報到（HELLO）就斷線，避免佔著位子不做事
+MESSAGE_TIMEOUT = 10           # 一則訊息開始傳之後，幾秒內要傳完（防止故意慢慢傳）
+RATE_LIMIT = 20                # 每條連線每秒最多幾個請求
+RATE_LIMIT_STRIKES = 50        # 超速被拒絕累積這麼多次就斷線
+MAX_LOGIN_FAILURES = 5         # 同一個 IP 密碼錯幾次就暫時封鎖
+LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
+
+# 只是查詢、不會改資料的指令；廚師和櫃檯自動刷新時會一直送，不寫進 log 避免洗版
+QUIET_COMMANDS = {'MENU', 'MY_ORDERS', 'LIST_ORDERS'}
+
 log = logging.getLogger('server')
+
+
+class CloseConnection(Exception):
+    """處理到一半發現要把這條連線關掉。reply 是關掉前回給對方的最後一則訊息。"""
+
+    def __init__(self, reply):
+        super().__init__(reply['error'])
+        self.reply = reply
 
 
 def error_reply(message):
@@ -40,6 +63,12 @@ def is_int(value):
     """是不是整數（排除 True/False，因為 Python 把它們也當成整數）。"""
     return isinstance(value, int) and not isinstance(value, bool)
 
+
+def now_text():
+    return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+# ---------- 讀取資料檔 ----------
 
 def load_menu(path):
     """讀取菜單檔，並檢查格式是否正確。"""
@@ -63,7 +92,22 @@ def load_orders(path):
     if not (isinstance(data, dict) and is_int(data.get('next_id'))
             and isinstance(data.get('orders'), list)):
         raise ValueError('{} 格式不正確，請檢查或先備份後刪除'.format(path))
+    # hidden：廚師、櫃檯各自「刪除（隱藏）」了哪些訂單。訂單本身永遠不刪。
+    hidden = data.setdefault('hidden', {})
+    for role in HIDEABLE:
+        hidden.setdefault(role, [])
     return data
+
+
+def load_accounts(path):
+    """讀取廚師和櫃檯的密碼。"""
+    accounts = load_json(path, None)
+    if not isinstance(accounts, dict):
+        raise ValueError('找不到或看不懂 {}（廚師和櫃檯的密碼檔）'.format(path))
+    for role in (CHEF, COUNTER):
+        if not isinstance(accounts.get(role), str) or not accounts[role]:
+            raise ValueError('{} 裡缺少「{}」的密碼'.format(path, role))
+    return accounts
 
 
 class OrderServer:
@@ -71,21 +115,46 @@ class OrderServer:
 
     def __init__(self, data_dir=DATA_DIR):
         self.data_dir = data_dir
+        self.menu_file = os.path.join(data_dir, 'menu.json')
         self.orders_file = os.path.join(data_dir, 'orders.json')
         # 多條執行緒會同時讀寫共用資料，用鎖（Lock）確保一次只有一條在改
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()           # 保護菜單和訂單
+        self.conn_lock = threading.Lock()      # 保護連線清單和防護用的計數
         self.stopping = threading.Event()
-        self.menu = load_menu(os.path.join(data_dir, 'menu.json'))
+        self.menu = load_menu(self.menu_file)
         self.order_data = load_orders(self.orders_file)
-        # 指令名稱 → (處理函式, 需要的角色；None 代表誰都能用)
+        self.accounts = load_accounts(os.path.join(data_dir, 'accounts.json'))
+
+        # 防護設定放在物件上，測試時可以改小
+        self.max_connections = MAX_CONNECTIONS
+        self.max_connections_per_ip = MAX_CONNECTIONS_PER_IP
+        self.login_timeout = LOGIN_TIMEOUT
+        self.message_timeout = MESSAGE_TIMEOUT
+        self.rate_limit = RATE_LIMIT
+        self.rate_limit_strikes = RATE_LIMIT_STRIKES
+        self.max_login_failures = MAX_LOGIN_FAILURES
+        self.login_lock_seconds = LOGIN_LOCK_SECONDS
+
+        self.connections = {}                      # 連線編號 → {'sock', 'session'}
+        self.ip_counts = collections.Counter()     # IP → 目前幾條連線
+        self.next_conn_id = 1
+        self.login_failures = {}                   # IP → [密碼錯誤的時間, ...]
+        self.last_warning = {}                     # 避免被攻擊時同樣的警告洗版
+
+        # 指令名稱 → (處理函式, 可以使用的角色；None 代表誰都能用)
         self.handlers = {
             'MENU': (self.cmd_menu, None),
             'HELLO': (self.cmd_hello, None),
-            'ORDER': (self.cmd_order, 'customer'),
-            'MY_ORDERS': (self.cmd_my_orders, 'customer'),
+            'ORDER': (self.cmd_order, (CUSTOMER,)),
+            'MY_ORDERS': (self.cmd_my_orders, (CUSTOMER,)),
+            'LIST_ORDERS': (self.cmd_list_orders, (CHEF, COUNTER)),
+            'MARK_DONE': (self.cmd_mark_done, (CHEF,)),
+            'PAY': (self.cmd_pay, (COUNTER,)),
+            'VOID': (self.cmd_void, (COUNTER,)),
+            'HIDE': (self.cmd_hide, (CHEF, COUNTER)),
         }
 
-    # ---------- 連線管理 ----------
+    # ================= 連線管理 =================
 
     def serve_forever(self, listener, poll_interval=1.0):
         """不斷接受新連線，每個連線交給一條新的執行緒處理。
@@ -106,56 +175,148 @@ class OrderServer:
                     break
                 raise
             sock.settimeout(None)
-            thread = threading.Thread(target=self.handle_conversation,
-                                      args=(sock, address), daemon=True)
-            thread.start()
+            session = self.register(sock, address)
+            if session is not None:
+                thread = threading.Thread(target=self.handle_conversation,
+                                          args=(sock, session), daemon=True)
+                thread.start()
 
     def stop(self):
         self.stopping.set()
 
-    def handle_conversation(self, sock, address):
-        """和一個客戶端一問一答，直到對方離線。"""
-        # session：這條連線的身分，HELLO 之後才會填上
-        session = {'address': address, 'role': None, 'table': None}
-        log.info('連線進來：%s', who(session))
-        reader = MessageReader(sock)
+    def register(self, sock, address):
+        """登記新連線。超過連線上限就回覆原因並關掉，回傳 None。"""
+        ip = address[0]
+        with self.conn_lock:
+            if len(self.connections) >= self.max_connections:
+                reason = '伺服器連線數已滿（上限 {} 條），請稍後再試'.format(self.max_connections)
+            elif self.ip_counts[ip] >= self.max_connections_per_ip:
+                reason = '同一台電腦的連線太多（上限 {} 條）'.format(self.max_connections_per_ip)
+            else:
+                reason = None
+                session = {'id': self.next_conn_id, 'address': address,
+                           'role': None, 'table': None,
+                           'since': time.strftime('%H:%M:%S'), 'kicked': False}
+                self.next_conn_id += 1
+                self.connections[session['id']] = {'sock': sock, 'session': session}
+                self.ip_counts[ip] += 1
+        if reason is None:
+            log.info('連線進來：%s', who(session))
+            return session
+
+        self.warn_once('reject-' + ip, '拒絕 %s 的新連線：%s', ip, reason)
+        try:
+            sock.settimeout(1.0)
+            send_message(sock, error_reply(reason))
+        except OSError:
+            pass
+        sock.close()
+        return None
+
+    def unregister(self, session):
+        ip = session['address'][0]
+        with self.conn_lock:
+            self.connections.pop(session['id'], None)
+            self.ip_counts[ip] -= 1
+            if self.ip_counts[ip] <= 0:
+                del self.ip_counts[ip]
+
+    def warn_once(self, key, message, *args):
+        """同一種警告 5 秒內只記一次，避免被攻擊時 log 檔被灌爆。"""
+        now = time.monotonic()
+        with self.conn_lock:
+            if now - self.last_warning.get(key, float('-inf')) < 5:
+                return
+            self.last_warning[key] = now
+        log.warning(message, *args)
+
+    def handle_conversation(self, sock, session):
+        """和一個客戶端一問一答，直到對方離線或被斷線。"""
+        reader = MessageReader(sock, message_timeout=self.message_timeout)
+        login_deadline = time.monotonic() + self.login_timeout
+        recent = collections.deque(maxlen=self.rate_limit)   # 最近幾次請求的時間
+        strikes = 0
         try:
             while True:
+                # 還沒報到的連線有時間限制；報到之後可以一直連著
+                if session['role'] is None:
+                    reader.idle_timeout = max(0.01, login_deadline - time.monotonic())
+                else:
+                    reader.idle_timeout = None
+
                 try:
                     request = reader.read_message()
                 except MessageTooLong as e:
-                    log.warning('%s 送來過長訊息，強制斷線（%s）', who(session), e)
-                    send_message(sock, error_reply('訊息太長，連線已關閉'))
-                    break
+                    raise CloseConnection(error_reply('訊息太長，連線已關閉（{}）'.format(e)))
                 except ProtocolError as e:
-                    log.warning('%s 送來格式錯誤的訊息', who(session))
+                    self.warn_once('bad-{}'.format(session['id']),
+                                   '%s 送來格式錯誤的訊息', who(session))
                     send_message(sock, error_reply(str(e)))
                     continue
 
-                log.info('%s 要求 %s', who(session), request.get('cmd'))
+                # 每秒請求上限：最近 rate_limit 個請求如果都在 1 秒內，就拒絕這一個
+                now = time.monotonic()
+                if len(recent) == recent.maxlen and now - recent[0] < 1.0:
+                    strikes += 1
+                    self.warn_once('rate-{}'.format(session['id']),
+                                   '%s 請求太頻繁（每秒超過 %d 個），已拒絕',
+                                   who(session), self.rate_limit)
+                    if strikes >= self.rate_limit_strikes:
+                        raise CloseConnection(error_reply('請求太頻繁，連線已關閉'))
+                    send_message(sock, error_reply('請求太頻繁，請稍後再試'))
+                    continue
+                recent.append(now)
+
+                cmd = request.get('cmd')
+                if cmd not in QUIET_COMMANDS:
+                    log.info('%s 要求 %s', who(session), cmd)
                 send_message(sock, self.dispatch(request, session))
+
+        except CloseConnection as e:
+            log.warning('%s 被強制斷線：%s', who(session), e)
+            try:
+                send_message(sock, e.reply)
+            except OSError:
+                pass
+        except ReadTimeout as e:
+            # 這種情況是伺服器主動斷線，對方沒有在等回覆，所以不送訊息，直接關
+            if session['role'] is None and not reader.buffer:
+                log.warning('%s 超過 %s 秒沒有報到，已斷線', who(session), self.login_timeout)
+            else:
+                log.warning('%s 已斷線：%s', who(session), e)
         except EOFError:
-            log.info('已離線：%s', who(session))
+            if session['kicked']:
+                log.info('已被伺服器踢出：%s', who(session))
+            else:
+                log.info('已離線：%s', who(session))
         except OSError as e:
-            log.warning('%s 連線異常：%s', who(session), e)
+            if session['kicked']:
+                log.info('已被伺服器踢出：%s', who(session))
+            else:
+                log.warning('%s 連線異常：%s', who(session), e)
         finally:
             sock.close()
+            self.unregister(session)
 
     def dispatch(self, request, session):
         """依照 cmd 找到對應的處理函式，並檢查身分。"""
         cmd = request.get('cmd')
         if cmd not in self.handlers:
             return error_reply('未知的指令：{}'.format(cmd))
-        handler, required_role = self.handlers[cmd]
-        if required_role is not None and session['role'] != required_role:
-            return error_reply('沒有權限：請先用 HELLO 報身分')
+        handler, roles = self.handlers[cmd]
+        if roles is not None and session['role'] not in roles:
+            if session['role'] is None:
+                return error_reply('沒有權限：請先用 HELLO 報身分')
+            return error_reply('沒有權限：{}不能使用 {}'.format(ROLE_LABELS[session['role']], cmd))
         try:
             return handler(request, session)
+        except CloseConnection:
+            raise
         except Exception:
             log.exception('處理指令 %s 時發生錯誤', cmd)
             return error_reply('伺服器內部錯誤')
 
-    # ---------- 各指令 ----------
+    # ================= 客戶端指令 =================
 
     def cmd_menu(self, request, session):
         """MENU：回傳整份菜單。"""
@@ -164,17 +325,55 @@ class OrderServer:
         return {'ok': True, 'menu': items}
 
     def cmd_hello(self, request, session):
-        """HELLO：報身分。目前只有顧客（步驟 3、4 再加廚師和櫃檯）。"""
+        """HELLO：報身分。顧客報桌號；廚師、櫃檯要密碼。"""
         role = request.get('role')
-        if role != 'customer':
+        if role == CUSTOMER:
+            table = request.get('table')
+            if not is_int(table) or not MIN_TABLE <= table <= MAX_TABLE:
+                return error_reply('桌號必須是 {}–{} 的整數'.format(MIN_TABLE, MAX_TABLE))
+            session['role'], session['table'] = CUSTOMER, table
+        elif role in (CHEF, COUNTER):
+            ip = session['address'][0]
+            self.check_login_lock(ip)
+            password = request.get('password')
+            correct = self.accounts[role]
+            if not (isinstance(password, str)
+                    and hmac.compare_digest(password.encode('utf-8'), correct.encode('utf-8'))):
+                locked = self.record_login_failure(ip)
+                log.warning('%s 以%s身分登入失敗（密碼錯誤）', who(session), ROLE_LABELS[role])
+                if locked:
+                    raise CloseConnection(error_reply(
+                        '密碼錯誤太多次，請 {} 秒後再試'.format(self.login_lock_seconds)))
+                return error_reply('密碼錯誤')
+            with self.conn_lock:
+                self.login_failures.pop(ip, None)
+            session['role'], session['table'] = role, None
+        else:
             return error_reply('不支援的角色：{}'.format(role))
-        table = request.get('table')
-        if not is_int(table) or not MIN_TABLE <= table <= MAX_TABLE:
-            return error_reply('桌號必須是 {}–{} 的整數'.format(MIN_TABLE, MAX_TABLE))
-        session['role'] = role
-        session['table'] = table
         log.info('%s 報到', who(session))
-        return {'ok': True, 'role': role, 'table': table}
+        return {'ok': True, 'role': role, 'table': session['table']}
+
+    def check_login_lock(self, ip):
+        """這個 IP 最近密碼錯太多次就拒絕登入。"""
+        now = time.monotonic()
+        with self.conn_lock:
+            recent = [t for t in self.login_failures.get(ip, [])
+                      if now - t < self.login_lock_seconds]
+            if recent:
+                self.login_failures[ip] = recent
+            else:
+                self.login_failures.pop(ip, None)
+            locked = len(recent) >= self.max_login_failures
+        if locked:
+            raise CloseConnection(error_reply(
+                '密碼錯誤太多次，請 {} 秒後再試'.format(self.login_lock_seconds)))
+
+    def record_login_failure(self, ip):
+        """記一次密碼錯誤；回傳是否已達封鎖次數。"""
+        with self.conn_lock:
+            failures = self.login_failures.setdefault(ip, [])
+            failures.append(time.monotonic())
+            return len(failures) >= self.max_login_failures
 
     def cmd_order(self, request, session):
         """ORDER：顧客點餐。價格以伺服器當下的菜單為準，並記在訂單裡。"""
@@ -204,27 +403,22 @@ class OrderServer:
                                     'price': dish['price'], 'qty': qty,
                                     'subtotal': dish['price'] * qty})
 
+            backup = copy.deepcopy(self.order_data)
             order = {
                 'id': self.order_data['next_id'],
                 'table': session['table'],
                 'items': order_items,
                 'total': sum(item['subtotal'] for item in order_items),
                 'status': PENDING,
-                'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'created_at': now_text(),
             }
             self.order_data['next_id'] += 1
             self.order_data['orders'].append(order)
-            try:
-                save_json(self.orders_file, self.order_data)
-            except OSError:
-                # 存檔失敗就撤回，避免「顧客看到失敗、伺服器卻有這筆訂單」
-                self.order_data['orders'].pop()
-                self.order_data['next_id'] -= 1
-                raise
+            self.save_orders(backup)
             result = copy.deepcopy(order)
 
-        log.info('%s 下單 #%d：%s，共 %d 元（%s）', who(session), order['id'],
-                 describe_items(order_items), order['total'], STATUS_LABELS[PENDING])
+        log.info('%s 下單 #%d：%s，共 %d 元', who(session), result['id'],
+                 describe_items(order_items), result['total'])
         return {'ok': True, 'order': result}
 
     def cmd_my_orders(self, request, session):
@@ -234,41 +428,252 @@ class OrderServer:
                       if order['table'] == session['table']]
         return {'ok': True, 'orders': orders}
 
+    def cmd_list_orders(self, request, session):
+        """LIST_ORDERS：廚師、櫃檯看訂單（自己刪除過的不會出現）。"""
+        role = session['role']
+        with self.lock:
+            hidden = set(self.order_data['hidden'][role])
+            orders = [copy.deepcopy(order) for order in self.order_data['orders']
+                      if order['id'] not in hidden]
+            reply = {'ok': True, 'orders': orders}
+            if role == COUNTER:
+                # 已結帳的總金額（包含櫃檯已經刪除的，因為錢確實收了）
+                reply['paid_total'] = sum(order['total'] for order in self.order_data['orders']
+                                          if order['status'] == PAID)
+        return reply
+
+    def cmd_mark_done(self, request, session):
+        """MARK_DONE：廚師做好了。待製作 → 已完成。"""
+        return self.change_status(session, request.get('id'), (PENDING,), DONE,
+                                  'done_at', '標記完成')
+
+    def cmd_pay(self, request, session):
+        """PAY：櫃檯結帳。已完成 → 已結帳。"""
+        return self.change_status(session, request.get('id'), (DONE,), PAID,
+                                  'paid_at', '結帳')
+
+    def cmd_void(self, request, session):
+        """VOID：櫃檯作廢（例如顧客點錯）。待製作、已完成 → 已作廢。紀錄保留。"""
+        return self.change_status(session, request.get('id'), (PENDING, DONE), VOID,
+                                  'voided_at', '作廢')
+
+    def change_status(self, session, order_id, allowed_from, new_status, time_field, verb):
+        """改訂單狀態的共用流程：找訂單 → 檢查目前狀態 → 修改 → 存檔。"""
+        if not is_int(order_id):
+            return error_reply('請提供訂單編號')
+        with self.lock:
+            order = self.find_order(order_id)
+            if order is None:
+                return error_reply('找不到訂單 #{}'.format(order_id))
+            if order['status'] not in allowed_from:
+                return error_reply('訂單 #{} 目前是「{}」，不能{}'.format(
+                    order_id, STATUS_LABELS[order['status']], verb))
+            backup = copy.deepcopy(self.order_data)
+            order['status'] = new_status
+            order[time_field] = now_text()
+            self.save_orders(backup)
+            result = copy.deepcopy(order)
+        log.info('%s 將訂單 #%d（%d 號桌，%d 元）%s', who(session), order_id,
+                 result['table'], result['total'], verb)
+        return {'ok': True, 'order': result}
+
+    def cmd_hide(self, request, session):
+        """HIDE：廚師、櫃檯把訂單從自己的畫面刪除。伺服器的紀錄不會刪。"""
+        order_id = request.get('id')
+        role = session['role']
+        if not is_int(order_id):
+            return error_reply('請提供訂單編號')
+        with self.lock:
+            order = self.find_order(order_id)
+            hidden = self.order_data['hidden'][role]
+            if order is None:
+                return error_reply('找不到訂單 #{}'.format(order_id))
+            if order_id in hidden:
+                return error_reply('訂單 #{} 已經刪除過了'.format(order_id))
+            if order['status'] not in HIDEABLE[role]:
+                return error_reply('訂單 #{} 目前是「{}」，還沒處理完不能刪除'.format(
+                    order_id, STATUS_LABELS[order['status']]))
+            backup = copy.deepcopy(self.order_data)
+            hidden.append(order_id)
+            self.save_orders(backup)
+        log.info('%s 從自己的畫面刪除訂單 #%d（伺服器紀錄保留）', who(session), order_id)
+        return {'ok': True, 'id': order_id}
+
+    def find_order(self, order_id):
+        """找訂單（呼叫的人要先拿到 self.lock）。"""
+        for order in self.order_data['orders']:
+            if order['id'] == order_id:
+                return order
+        return None
+
+    def save_orders(self, backup):
+        """存訂單檔；失敗就把資料還原成 backup（呼叫的人要先拿到 self.lock）。
+
+        這樣不會出現「回覆對方失敗、伺服器裡卻改了」的情況。
+        """
+        try:
+            save_json(self.orders_file, self.order_data)
+        except OSError:
+            self.order_data = backup
+            raise
+
+    # ================= 伺服器主控台用的功能 =================
+
+    def add_dish(self, name, price):
+        name = check_dish_name(name)
+        check_price(price)
+        with self.lock:
+            if any(dish['name'] == name for dish in self.menu):
+                raise ValueError('菜單上已經有「{}」了'.format(name))
+            backup = copy.deepcopy(self.menu)
+            dish = {'id': max([d['id'] for d in self.menu] + [0]) + 1,
+                    'name': name, 'price': price}
+            self.menu.append(dish)
+            self.save_menu(backup)
+        log.info('伺服器新增菜品 #%d %s %d 元', dish['id'], name, price)
+        return dish
+
+    def set_price(self, dish_id, price):
+        check_price(price)
+        with self.lock:
+            dish = self.find_dish(dish_id)
+            backup = copy.deepcopy(self.menu)
+            old_price = dish['price']
+            dish['price'] = price
+            self.save_menu(backup)
+        log.info('伺服器修改菜品 #%d %s 價格：%d → %d 元', dish_id, dish['name'], old_price, price)
+        return dish
+
+    def remove_dish(self, dish_id):
+        with self.lock:
+            dish = self.find_dish(dish_id)
+            if len(self.menu) == 1:
+                raise ValueError('菜單至少要留一道菜')
+            backup = copy.deepcopy(self.menu)
+            self.menu.remove(dish)
+            self.save_menu(backup)
+        log.info('伺服器移除菜品 #%d %s（舊訂單不受影響）', dish_id, dish['name'])
+        return dish
+
+    def find_dish(self, dish_id):
+        for dish in self.menu:
+            if dish['id'] == dish_id:
+                return dish
+        raise ValueError('菜單上沒有編號 {} 的菜'.format(dish_id))
+
+    def save_menu(self, backup):
+        try:
+            save_json(self.menu_file, self.menu)
+        except OSError:
+            self.menu = backup
+            raise
+
+    def menu_snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self.menu)
+
+    def orders_snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self.order_data)
+
+    def list_connections(self):
+        with self.conn_lock:
+            return [dict(entry['session']) for entry in self.connections.values()]
+
+    def kick(self, conn_id):
+        """踢掉一條連線。回傳是否找到這條連線。"""
+        with self.conn_lock:
+            entry = self.connections.get(conn_id)
+            if entry is None:
+                return False
+            entry['session']['kicked'] = True
+            sock = entry['sock']
+        try:
+            sock.shutdown(socket.SHUT_RDWR)   # 讓那條連線的 recv() 馬上結束
+        except OSError:
+            pass
+        return True
+
+
+def check_dish_name(name):
+    name = name.strip()
+    if not 1 <= len(name) <= 20:
+        raise ValueError('品名要 1–20 個字')
+    return name
+
+
+def check_price(price):
+    if not is_int(price) or not 0 <= price <= 99999:
+        raise ValueError('價格必須是 0–99999 的整數')
+
 
 def who(session):
-    """在 log 裡標示是誰：例如「3 號桌顧客(127.0.0.1:50123)」。"""
+    """在 log 裡標示是誰：例如「3 號桌顧客(127.0.0.1:50123)」「廚師(127.0.0.1:50124)」。"""
     address = '{}:{}'.format(*session['address'][:2])
-    if session['role'] == 'customer':
+    role = session['role']
+    if role == CUSTOMER:
         return '{} 號桌顧客({})'.format(session['table'], address)
+    if role in (CHEF, COUNTER):
+        return '{}({})'.format(ROLE_LABELS[role], address)
     return address
 
 
+class ScreenSwitch(logging.Filter):
+    """控制 log 要不要印在伺服器畫面上（pause / resume）。檔案永遠照寫。"""
+
+    def __init__(self):
+        super().__init__()
+        self.enabled = True
+
+    def filter(self, record):
+        return self.enabled
+
+
 def setup_logging():
-    """log 同時印在畫面上，也存到 server.log。"""
+    """log 同時印在畫面上，也存到 server.log。回傳控制畫面輸出的開關。"""
+    switch = ScreenSwitch()
+    screen = logging.StreamHandler()
+    screen.addFilter(switch)
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s [%(levelname)s] %(message)s',
-        handlers=[logging.StreamHandler(),
-                  logging.FileHandler(LOG_FILE, encoding='utf-8')],
+        handlers=[screen, logging.FileHandler(LOG_FILE, encoding='utf-8')],
     )
+    return switch
 
 
 def main():
+    from server_console import ServerConsole
+
     address = zen_utils.parse_command_line('點餐與管理系統 — 伺服器')
-    setup_logging()
+    switch = setup_logging()
     try:
         server = OrderServer()
     except (OSError, ValueError) as e:
         log.error('讀取資料失敗：%s', e)
         return
-    listener = zen_utils.create_srv_socket(address)
-    log.info('伺服器啟動，菜單共 %d 項、訂單共 %d 筆。按 Ctrl+C 關閉。',
+    try:
+        listener = zen_utils.create_srv_socket(address)
+    except OSError as e:
+        log.error('無法在 %s:%s 開啟伺服器：%s（埠號可能已被占用）', address[0], address[1], e)
+        return
+
+    accept_thread = threading.Thread(target=server.serve_forever, args=(listener,), daemon=True)
+    accept_thread.start()
+    log.info('伺服器啟動，菜單 %d 項、訂單 %d 筆。輸入 help 看管理指令，輸入 quit 或按 Ctrl+C 關閉。',
              len(server.menu), len(server.order_data['orders']))
     try:
-        server.serve_forever(listener)
+        if not ServerConsole(server, switch).run():
+            # 沒有鍵盤可以輸入（例如被放在背景執行），伺服器照常服務，直到按 Ctrl+C
+            log.info('主控台沒有輸入，伺服器繼續運作；按 Ctrl+C 關閉。')
+            while accept_thread.is_alive():
+                accept_thread.join(0.5)
+        log.info('伺服器關閉')
     except KeyboardInterrupt:
         log.info('伺服器關閉（Ctrl+C）')
     finally:
+        server.stop()
+        accept_thread.join(timeout=2)
         listener.close()
 
 

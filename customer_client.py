@@ -6,8 +6,8 @@
     python customer_client.py 192.168.x.x        連到其他電腦上的伺服器
     python customer_client.py 127.0.0.1 -p 1060  指定埠號（預設 1060）
 
-目前完成：步驟 1（查看菜單）、步驟 2（報桌號、點餐、查訂單）。
-顧客送出的訂單不能取消、也不能刪除。
+功能：報桌號、看菜單、點餐、查自己這桌的訂單狀態。
+顧客送出的訂單不能取消、也不能刪除（點錯請找櫃檯作廢）。
 """
 
 import zen_utils
@@ -51,7 +51,7 @@ def login(conn):
     while True:
         table = ask_int('請輸入桌號（{}–{}）> '.format(MIN_TABLE, MAX_TABLE),
                         MIN_TABLE, MAX_TABLE)
-        reply = conn.request('HELLO', role='customer', table=table)
+        reply = conn.hello(role='customer', table=table)
         if reply.get('ok'):
             return table
         print('錯誤：{}'.format(reply.get('error')))

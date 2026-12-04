@@ -7,27 +7,38 @@
     伺服器 → 客戶端： {"ok": true, "menu": [{"id": 1, "name": "牛肉麵", "price": 120}, ...]}
     出錯時：          {"ok": false, "error": "錯誤原因"}
 
-和課本 zen_utils.py 的 recv_until() 相比，改良了三點：
+和課本 zen_utils.py 的 recv_until() 相比，改良了四點：
 1. 結尾符號：課本用 '?' 當結尾，但訊息內容本身也可能有 '?'。
    JSON 會把內容裡的換行寫成 \\n 兩個字元，所以真正的換行只會出現在訊息結尾，不會切錯。
 2. 訊息邊界：課本一次 recv() 收到兩則訊息時會黏成一則；
    這裡用緩衝區（buffer）暫存，每次只切出一則完整訊息，剩下的留給下一次。
 3. 長度上限：課本沒有上限，對方一直送不帶結尾的資料就會吃光記憶體；
    這裡超過 MAX_MESSAGE_BYTES 就拒絕。
+4. 時間上限：課本會永遠等下去；伺服器端可以設定「閒置多久斷線」
+   和「一則訊息開始傳之後，多久內要傳完」，防止連上來卻不講完話的連線佔住資源。
 
-指令一覽（目前已完成的）：
+指令一覽：
 
-    指令        誰能用        要送的欄位                         成功時回覆的欄位
-    ---------  ------------  ---------------------------------  ----------------
-    MENU       任何人         （無）                              menu
-    HELLO      任何人         role="customer", table=桌號         role, table
-    ORDER      顧客（已 HELLO） items=[{"id": 菜品編號, "qty": 數量}]  order
-    MY_ORDERS  顧客（已 HELLO） （無）                              orders
+    指令        誰能用              要送的欄位                              成功時回覆的欄位
+    ----------  ------------------  --------------------------------------  ------------------
+    MENU        任何人               （無）                                   menu
+    HELLO       任何人               顧客：role="customer", table=桌號         role, table
+                                     廚師／櫃檯：role="chef"/"counter",
+                                     password=密碼
+    ORDER       顧客                 items=[{"id": 菜品編號, "qty": 數量}]      order
+    MY_ORDERS   顧客                 （無）                                   orders
+    LIST_ORDERS 廚師、櫃檯            （無）                                   orders（櫃檯另有 paid_total）
+    MARK_DONE   廚師                 id=訂單編號                               order
+    PAY         櫃檯                 id=訂單編號                               order
+    VOID        櫃檯                 id=訂單編號                               order
+    HIDE        廚師、櫃檯            id=訂單編號                               id
 
 每條連線要先用 HELLO 報身分，伺服器才會讓它用該角色的指令。
 """
 
 import json
+import socket
+import time
 
 ENCODING = 'utf-8'
 DELIMITER = b'\n'
@@ -40,6 +51,10 @@ MIN_TABLE, MAX_TABLE = 1, 20      # 桌號範圍
 MIN_QTY, MAX_QTY = 1, 20          # 每道菜的數量範圍
 MAX_ITEMS_PER_ORDER = 20          # 一張訂單最多幾道不同的菜
 
+# 角色
+CUSTOMER, CHEF, COUNTER = 'customer', 'chef', 'counter'
+ROLE_LABELS = {CUSTOMER: '顧客', CHEF: '廚師', COUNTER: '櫃檯'}
+
 # 訂單狀態：程式裡用英文代碼，畫面上顯示中文
 PENDING, DONE, PAID, VOID = 'PENDING', 'DONE', 'PAID', 'VOID'
 STATUS_LABELS = {
@@ -47,6 +62,12 @@ STATUS_LABELS = {
     DONE: '已完成',
     PAID: '已結帳',
     VOID: '已作廢',
+}
+
+# 廚師、櫃檯各自可以「刪除（隱藏）」哪些狀態的訂單；還沒處理完的不能刪
+HIDEABLE = {
+    CHEF: (DONE, PAID, VOID),
+    COUNTER: (PAID, VOID),
 }
 
 
@@ -61,6 +82,10 @@ class ProtocolError(Exception):
 
 class MessageTooLong(ProtocolError):
     """訊息超過長度上限。"""
+
+
+class ReadTimeout(Exception):
+    """等太久：閒置超過時間，或一則訊息沒有在時間內傳完。"""
 
 
 def encode_message(obj):
@@ -86,20 +111,30 @@ def send_message(sock, obj):
 
 
 class MessageReader:
-    """從 socket 一次讀出一則完整訊息（zen_utils.recv_until 的改良版）。"""
+    """從 socket 一次讀出一則完整訊息（zen_utils.recv_until 的改良版）。
 
-    def __init__(self, sock, max_bytes=MAX_MESSAGE_BYTES):
+    idle_timeout：還沒收到任何資料時最多等幾秒（None = 一直等）
+    message_timeout：一則訊息開始傳之後，最多幾秒要傳完（None = 不限制）
+    兩個都是 None 時完全不動 socket 本身的逾時設定（客戶端用這種）。
+    """
+
+    def __init__(self, sock, max_bytes=MAX_MESSAGE_BYTES,
+                 idle_timeout=None, message_timeout=None):
         self.sock = sock
         self.max_bytes = max_bytes
         self.buffer = b''
+        self.idle_timeout = idle_timeout
+        self.message_timeout = message_timeout
+        self.manage_timeouts = idle_timeout is not None or message_timeout is not None
 
     def read_message(self):
         """讀出下一則訊息並回傳 dict。
 
         對方關閉連線時丟出 EOFError；
         格式錯誤丟出 ProtocolError（這一行已被丟棄，可以繼續讀下一則）；
-        太長丟出 MessageTooLong（應該直接斷線）。
+        太長丟出 MessageTooLong、等太久丟出 ReadTimeout（這兩種應該直接斷線）。
         """
+        started = time.monotonic() if self.buffer else None
         while True:
             index = self.buffer.find(DELIMITER)
             if index >= 0:
@@ -112,9 +147,26 @@ class MessageReader:
             if len(self.buffer) > self.max_bytes:
                 raise MessageTooLong('訊息超過 {} bytes'.format(self.max_bytes))
 
-            data = self.sock.recv(RECV_SIZE)
+            if self.manage_timeouts:
+                self.sock.settimeout(self._timeout_for_next_recv(started))
+            try:
+                data = self.sock.recv(RECV_SIZE)
+            except socket.timeout:
+                if self.buffer:
+                    raise ReadTimeout('一則訊息超過 {} 秒還沒傳完'.format(self.message_timeout))
+                raise ReadTimeout('閒置超過 {} 秒'.format(round(self.idle_timeout)))
             if not data:
                 if self.buffer:
                     raise EOFError('連線在訊息傳到一半時被關閉')
                 raise EOFError('對方已關閉連線')
+            if started is None:
+                started = time.monotonic()
             self.buffer += data
+
+    def _timeout_for_next_recv(self, started):
+        if self.buffer and self.message_timeout is not None:
+            remaining = started + self.message_timeout - time.monotonic()
+            if remaining <= 0:
+                raise ReadTimeout('一則訊息超過 {} 秒還沒傳完'.format(self.message_timeout))
+            return remaining
+        return self.idle_timeout

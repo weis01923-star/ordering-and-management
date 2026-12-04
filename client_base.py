@@ -1,12 +1,16 @@
 """
-三個客戶端（顧客、廚師、櫃檯）共用的程式：連線、送出請求、印出表格。
+三個客戶端（顧客、廚師、櫃檯）共用的程式：連線、送出請求、讀取輸入、印出表格。
 """
 
+import getpass
+import signal
 import socket
 import sys
+import time
 import unicodedata
 
-from protocol import MessageReader, ProtocolError, send_message
+from protocol import (ROLE_LABELS, STATUS_LABELS, MessageReader, ProtocolError,
+                      describe_items, send_message)
 
 
 class ConnectionLost(Exception):
@@ -18,7 +22,12 @@ class ServerConnection:
 
     def __init__(self, address, timeout=10):
         # timeout：伺服器超過 10 秒沒回應就當作連線有問題
-        self.sock = socket.create_connection(address, timeout=timeout)
+        self.address = address
+        self.timeout = timeout
+        self.open()
+
+    def open(self):
+        self.sock = socket.create_connection(self.address, timeout=self.timeout)
         self.reader = MessageReader(self.sock)
 
     def request(self, cmd, **fields):
@@ -30,6 +39,22 @@ class ServerConnection:
             return self.reader.read_message()
         except (EOFError, OSError, ProtocolError) as e:
             raise ConnectionLost('和伺服器的連線中斷了（{}）'.format(e))
+
+    def hello(self, **fields):
+        """報身分（HELLO）。
+
+        伺服器會把「連上後太久沒報到」的連線關掉；如果使用者輸入桌號或密碼
+        想太久，這裡會自動重新連線一次再報到，使用者不會感覺到。
+        """
+        try:
+            return self.request('HELLO', **fields)
+        except ConnectionLost:
+            self.close()
+            try:
+                self.open()
+            except OSError as e:
+                raise ConnectionLost('重新連線失敗（{}）'.format(e))
+            return self.request('HELLO', **fields)
 
     def close(self):
         self.sock.close()
@@ -72,6 +97,82 @@ def ask_yes_no(prompt):
         print('請輸入 y 或 n')
 
 
+def ask_password(prompt):
+    """輸入密碼。在真的終端機上打字不會顯示出來；自動測試時改用一般輸入。"""
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
+def ask_order_id(prompt):
+    """輸入訂單編號，0 代表取消。"""
+    return ask_int(prompt, 0, 10 ** 9)
+
+
+# ---------- 廚師、櫃檯共用 ----------
+
+def staff_login(conn, role):
+    """廚師或櫃檯輸入密碼登入，直到成功為止。"""
+    label = ROLE_LABELS[role]
+    while True:
+        password = ask_password('請輸入{}密碼> '.format(label))
+        reply = conn.hello(role=role, password=password)
+        if reply.get('ok'):
+            print('登入成功，{}你好！'.format(label))
+            return
+        print('登入失敗：{}'.format(reply.get('error')))
+
+
+def fetch_orders(conn):
+    """向伺服器要訂單清單（LIST_ORDERS），回傳整個回覆；失敗時印出原因並回傳 None。"""
+    reply = conn.request('LIST_ORDERS')
+    if not reply.get('ok'):
+        print('錯誤：{}'.format(reply.get('error')))
+        return None
+    return reply
+
+
+def print_orders(orders, show_total, new_ids=()):
+    """印出訂單表格；new_ids 裡的訂單會標上「新」。"""
+    rows = []
+    for order in orders:
+        mark = ' 新' if order['id'] in new_ids else ''
+        row = ['#{}{}'.format(order['id'], mark),
+               '{} 號桌'.format(order['table']),
+               order['created_at'][11:16],
+               describe_items(order['items'])]
+        if show_total:
+            row.append(order['total'])
+        row.append(STATUS_LABELS.get(order['status'], order['status']))
+        rows.append(row)
+    headers = ['訂單', '桌號', '時間', '品項'] + (['金額'] if show_total else []) + ['狀態']
+    print_table(headers, rows)
+
+
+def watch(refresh, interval=3):
+    """自動刷新：每 interval 秒呼叫一次 refresh()，直到使用者按 Ctrl+C。
+
+    這裡把 Ctrl+C 改成「只設一個旗標」，等這一輪問完伺服器才停，
+    避免在送出請求、還沒收到回覆的瞬間中斷，讓之後的一問一答對不上。
+    """
+    stop = []
+
+    def on_ctrl_c(signum, frame):
+        stop.append(True)
+
+    previous = signal.signal(signal.SIGINT, on_ctrl_c)
+    print('\n自動刷新中（每 {} 秒），按 Ctrl+C 回到選單'.format(interval))
+    try:
+        while not stop:
+            refresh()
+            deadline = time.monotonic() + interval
+            while not stop and time.monotonic() < deadline:
+                time.sleep(0.1)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    print('\n已停止自動刷新')
+
+
 # ---------- 畫面顯示 ----------
 
 def display_width(text):
@@ -86,14 +187,19 @@ def pad(text, width):
     return text + ' ' * max(0, width - display_width(text))
 
 
-def print_table(headers, rows):
-    """印出對齊的表格。"""
+def format_table(headers, rows):
+    """把表格排成對齊的文字。"""
     widths = [display_width(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], display_width(cell))
-    line = '  '.join(pad(h, w) for h, w in zip(headers, widths))
-    print(line)
-    print('-' * display_width(line))
+    header_line = '  '.join(pad(h, w) for h, w in zip(headers, widths))
+    lines = [header_line, '-' * display_width(header_line)]
     for row in rows:
-        print('  '.join(pad(cell, w) for cell, w in zip(row, widths)))
+        lines.append('  '.join(pad(cell, w) for cell, w in zip(row, widths)))
+    return '\n'.join(lines)
+
+
+def print_table(headers, rows):
+    """印出對齊的表格。"""
+    print(format_table(headers, rows))
