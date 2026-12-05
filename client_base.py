@@ -24,6 +24,15 @@ class ConnectionLost(Exception):
     """和伺服器的連線中斷了。"""
 
 
+class CannotConnect(ConnectionLost):
+    """連不上伺服器（伺服器沒開、IP 或埠號錯、被防火牆擋住）。"""
+
+
+# 客戶端分不出斷線的原因（被踢、伺服器關閉、網路問題看起來都一樣），所以列出可能的原因，
+# 不顯示作業系統的原始錯誤（例如 Windows 的 [WinError 10053]），使用者看不懂。
+LOST_MESSAGE = '和伺服器的連線中斷了（可能是被伺服器中斷連線、伺服器已關閉，或網路斷線）'
+
+
 # 只是查詢、不會改資料的指令：途中按 Ctrl+C 可以直接取消
 READ_ONLY_COMMANDS = {'MENU', 'MY_ORDERS', 'LIST_ORDERS', 'HELLO'}
 
@@ -58,13 +67,16 @@ def capture_ctrl_c():
 class ServerConnection:
     """一條連到伺服器的 TCP 連線，用 request() 一問一答。"""
 
-    def __init__(self, address, timeout=10):
+    def __init__(self, address, timeout=10, connect=True):
         # timeout：伺服器超過 10 秒沒回應就當作連線有問題
+        # connect=False：先不連線，等 hello() 報到時才連（三個客戶端程式都這樣用）
         self.address = address
         self.timeout = timeout
         # 修改類操作途中按了 Ctrl+C、但伺服器已經做完：先讓畫面顯示結果，回到選單時再提醒
         self.ctrl_c_pending = False
-        self.open()
+        self.sock = None
+        if connect:
+            self.open()
 
     def open(self):
         self.sock = socket.create_connection(self.address, timeout=self.timeout)
@@ -94,32 +106,40 @@ class ServerConnection:
             self.ctrl_c_pending = True
 
     def _exchange(self, message):
+        if self.sock is None:
+            raise ConnectionLost('還沒有連上伺服器')
         try:
             send_message(self.sock, message)
             return self.reader.read_message()
         except ReadTimeout:
             raise ConnectionLost('伺服器超過 {} 秒沒有回應，連線已中斷'.format(self.timeout))
         except (EOFError, OSError, ProtocolError) as e:
-            raise ConnectionLost('和伺服器的連線中斷了（{}）'.format(e))
+            raise ConnectionLost(LOST_MESSAGE) from e
 
     def hello(self, **fields):
-        """報身分（HELLO）。
+        """報身分（HELLO），每次都用一條新的連線。
 
-        伺服器會把「連上後太久沒報到」的連線關掉；如果使用者輸入桌號或密碼
-        想太久，這裡會自動重新連線一次再報到，使用者不會感覺到。
+        伺服器規定「連上後 15 秒內要報到」，所以客戶端等使用者打完桌號或密碼才連線；
+        報到失敗（例如密碼打錯）就先斷開，等使用者重新輸入完再連。
+        這樣不會佔著連線等人打字，伺服器也不會因為「太久沒報到」跳出警告。
         """
+        self.close()
         try:
-            return self.request('HELLO', **fields)
-        except ConnectionLost:
+            self.open()
+        except OSError as e:
+            raise CannotConnect(
+                '連不上伺服器 {}:{}（{}）\n'
+                '請確認：1. 伺服器已經開啟  2. IP 和埠號正確  3. 防火牆沒有擋住'.format(
+                    self.address[0], self.address[1], e))
+        reply = self.request('HELLO', **fields)
+        if not reply.get('ok'):
             self.close()
-            try:
-                self.open()
-            except OSError as e:
-                raise ConnectionLost('重新連線失敗（{}）'.format(e))
-            return self.request('HELLO', **fields)
+        return reply
 
     def close(self):
-        self.sock.close()
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
 
 
 def change_request(conn, cmd, show_result, **fields):
@@ -145,16 +165,6 @@ def remind_ctrl_c(conn):
     if conn.ctrl_c_pending:
         conn.ctrl_c_pending = False
         print('（收到 Ctrl+C：剛才的操作已經完成，結果如上，已回到選單）')
-
-
-def connect_or_exit(address):
-    """連線到伺服器；連不上就印出原因並結束程式。"""
-    try:
-        return ServerConnection(address)
-    except OSError as e:
-        print('連不上伺服器 {}:{}（{}）'.format(address[0], address[1], e))
-        print('請確認：1. 伺服器已經開啟  2. IP 和埠號正確  3. 防火牆沒有擋住')
-        sys.exit(1)
 
 
 # ---------- 讀取使用者輸入 ----------
@@ -185,10 +195,13 @@ def ask_yes_no(prompt):
 
 
 def ask_password(prompt):
-    """輸入密碼。在真的終端機上打字不會顯示出來；自動測試時改用一般輸入。"""
-    if sys.stdin.isatty():
-        return getpass.getpass(prompt)
-    return input(prompt)
+    """輸入密碼。在真的終端機上，打的字會顯示成 *（Python 3.14 起才有這個功能，
+    舊版完全不顯示）；自動測試時改用一般輸入。"""
+    if not sys.stdin.isatty():
+        return input(prompt)
+    if sys.version_info >= (3, 14):
+        return getpass.getpass(prompt, echo_char='*')
+    return getpass.getpass(prompt)
 
 
 def ask_order_id(prompt):
@@ -205,9 +218,12 @@ def staff_login(conn, role):
         password = ask_password('請輸入{}密碼> '.format(label))
         reply = conn.hello(role=role, password=password)
         if reply.get('ok'):
+            print('已連線到伺服器 {}:{}'.format(*conn.address))
             print('登入成功，{}你好！'.format(label))
             return
         print('登入失敗：{}'.format(reply.get('error')))
+        if reply.get('error') == '密碼錯誤':
+            print('（請確認輸入法是英文、Caps Lock 沒有開）')
 
 
 def fetch_orders(conn):

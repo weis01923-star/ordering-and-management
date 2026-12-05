@@ -88,7 +88,7 @@ class TestTimeouts(ServerTestCase):
         self.assertLess(time.monotonic() - start, 3)
 
     def test_customer_client_reconnects_if_slow_to_type(self):
-        """真人輸入桌號比較慢，連線被逾時關掉也沒關係，客戶端會自動重連。"""
+        """舊連線放太久被伺服器關掉也沒關係：hello() 報到時一定會開一條新的連線。"""
         self.server.login_timeout = 0.3
         conn = self.connect()
         time.sleep(0.6)                           # 想太久

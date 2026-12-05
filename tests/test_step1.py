@@ -100,7 +100,8 @@ class TestCustomerProgram(ServerTestCase):
 
     def test_customer_without_server(self):
         self.stop_server()   # 伺服器關掉
-        output = self.run_client('customer_client.py', '', expect_code=1)
+        # 打完桌號才會連線，所以要先輸入桌號才會發現伺服器沒開
+        output = self.run_client('customer_client.py', '3\n', expect_code=1)
         self.assertIn('連不上伺服器', output)
 
 

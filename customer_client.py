@@ -10,9 +10,11 @@
 顧客送出的訂單不能取消、也不能刪除（點錯請找櫃檯作廢）。
 """
 
+import sys
+
 import zen_utils
-from client_base import (ConnectionLost, ask_int, ask_yes_no, change_request,
-                         connect_or_exit, print_table, remind_ctrl_c)
+from client_base import (CannotConnect, ConnectionLost, ServerConnection, ask_int, ask_yes_no,
+                         change_request, print_table, remind_ctrl_c)
 from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
                       STATUS_LABELS, describe_items)
 
@@ -53,21 +55,28 @@ def login(conn):
                         MIN_TABLE, MAX_TABLE)
         reply = conn.hello(role='customer', table=table)
         if reply.get('ok'):
+            print('已連線到伺服器 {}:{}'.format(*conn.address))
             return table
         print('錯誤：{}'.format(reply.get('error')))
 
 
 def choose_dishes(dishes):
-    """讓顧客一道一道加菜，回傳 {菜品編號: 數量}；什麼都沒點就回傳空的。"""
+    """讓顧客一道一道加菜，回傳 {菜品編號: 數量}；什麼都沒點就回傳空的。
+
+    每道菜可以先打編號、再打數量，也可以打在同一行，例如「1 2」= 1 號菜 2 份。
+    """
     cart = {}
-    print('\n請輸入菜品編號和數量，可以一直加；輸入 0 結束。')
+    print('\n輸入菜品編號和數量，例如「1 2」= 1 號菜 2 份（也可以先打編號、再打數量）。')
+    print('可以一直加，輸入 0 結束。')
     while True:
-        text = input('菜品編號（0 = 結束）> ').strip()
         try:
-            dish_id = int(text)
+            numbers = [int(part) for part in input('菜品編號（0 = 結束）> ').split()]
         except ValueError:
-            print('請輸入數字')
+            numbers = []
+        if len(numbers) not in (1, 2):
+            print('請輸入菜品編號，或「編號 數量」，例如 1 2')
             continue
+        dish_id = numbers[0]
         if dish_id == 0:
             return cart
         if dish_id not in dishes:
@@ -81,8 +90,14 @@ def choose_dishes(dishes):
         if already >= MAX_QTY:
             print('{} 已經點了 {} 份，不能再加'.format(name, already))
             continue
-        qty = ask_int('數量（{}–{}）> '.format(MIN_QTY, MAX_QTY - already),
-                      MIN_QTY, MAX_QTY - already)
+        most = MAX_QTY - already
+        if len(numbers) == 2:
+            qty = numbers[1]
+            if not MIN_QTY <= qty <= most:
+                print('數量請輸入 {}–{} 之間的數字'.format(MIN_QTY, most))
+                continue
+        else:
+            qty = ask_int('數量（{}–{}）> '.format(MIN_QTY, most), MIN_QTY, most)
         cart[dish_id] = already + qty
         print('已加入：{} x{}（這道菜目前共 {} 份）'.format(name, qty, cart[dish_id]))
 
@@ -181,9 +196,9 @@ def show_my_orders(conn, table):
 
 
 def main():
+    """執行顧客端。連不上伺服器時回傳 1（給作業系統的結束碼）。"""
     address = zen_utils.parse_command_line('點餐與管理系統 — 顧客端')
-    conn = connect_or_exit(address)
-    print('已連線到伺服器 {}:{}'.format(*address))
+    conn = ServerConnection(address, connect=False)    # 打完桌號才連線（見 hello()）
     try:
         table = login(conn)
         while True:
@@ -204,6 +219,9 @@ def main():
             except KeyboardInterrupt:
                 # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
                 print('\n（已取消。要離開請選 0）')
+    except CannotConnect as e:
+        print(e)
+        return 1
     except ConnectionLost as e:
         print(e)
     except (EOFError, KeyboardInterrupt):
@@ -211,7 +229,8 @@ def main():
     finally:
         conn.close()
         print('已離開，謝謝光臨！')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

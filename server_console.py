@@ -132,7 +132,7 @@ class ServerConsole:
 
     def cmd_kick(self, args):
         if len(args) != 1:
-            raise ValueError('用法：kick 連線編號（先用 who 查）')
+            raise ValueError('用法：kick 連線編號，例如 kick 6（編號用 who 查）')
         conn_id = parse_int(args[0], '連線編號')
         if self.server.kick(conn_id):
             self.out('已踢掉連線 {}'.format(conn_id))

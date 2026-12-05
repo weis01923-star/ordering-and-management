@@ -29,7 +29,7 @@ def main():
     address = zen_utils.parse_command_line('產生展示用的測試訂單')
     try:
         for table, items in DEMO_ORDERS:
-            conn = ServerConnection(address)
+            conn = ServerConnection(address, connect=False)    # hello() 報到時才連線
             try:
                 conn.hello(role='customer', table=table)
                 reply = conn.request('ORDER', items=[{'id': i, 'qty': q} for i, q in items])
@@ -41,8 +41,8 @@ def main():
                     table, order['id'], describe_items(order['items']), order['total']))
             else:
                 print('{} 號桌下單失敗：{}'.format(table, reply.get('error')))
-    except (OSError, ConnectionLost) as e:
-        print('連不上伺服器（{}），請先開啟伺服器'.format(e))
+    except ConnectionLost as e:          # 包含連不上伺服器（訊息裡有該檢查的項目）
+        print(e)
 
 
 if __name__ == '__main__':

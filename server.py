@@ -490,9 +490,15 @@ class OrderServer:
                     break
                 try:
                     cmd = request.get('cmd')
-                    if not (isinstance(cmd, str) and cmd in QUIET_COMMANDS):
+                    logged = not (isinstance(cmd, str) and cmd in QUIET_COMMANDS)
+                    if logged:
                         log.info('%s 要求 %s', who(session), safe_text(cmd))
-                    self.send(sock, self.dispatch(request, session))
+                    reply = self.dispatch(request, session)
+                    if logged and not reply.get('ok'):
+                        # 被擋下的操作也記下原因，事後查 log 才知道為什麼沒做
+                        log.info('%s 的 %s 被拒絕：%s', who(session), safe_text(cmd),
+                                 safe_text(reply.get('error'), limit=200))
+                    self.send(sock, reply)
                 finally:
                     with self.conn_lock:
                         self.busy -= 1

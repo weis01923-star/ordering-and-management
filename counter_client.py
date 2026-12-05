@@ -9,12 +9,13 @@
 只有「已結帳」或「已作廢」的訂單能刪除；刪除只影響自己的畫面，伺服器的紀錄會保留。
 """
 
+import sys
 import time
 
 import zen_utils
-from client_base import (ConnectionLost, ask_order_id, ask_yes_no, change_request,
-                         connect_or_exit, fetch_orders, print_orders, remind_ctrl_c,
-                         staff_login, watch)
+from client_base import (CannotConnect, ConnectionLost, ServerConnection, ask_order_id,
+                         ask_yes_no, change_request, fetch_orders, print_orders,
+                         remind_ctrl_c, staff_login, watch)
 from protocol import COUNTER, DONE, PENDING, describe_items
 
 OPTIONS = """
@@ -149,12 +150,15 @@ class CounterScreen:
 
 
 def main():
+    """執行櫃檯端。連不上伺服器時回傳 1（給作業系統的結束碼）。"""
     address = zen_utils.parse_command_line('點餐與管理系統 — 櫃檯端')
-    conn = connect_or_exit(address)
-    print('已連線到伺服器 {}:{}'.format(*address))
+    conn = ServerConnection(address, connect=False)    # 打完密碼才連線（見 hello()）
     try:
         staff_login(conn, COUNTER)
         CounterScreen(conn).run()
+    except CannotConnect as e:
+        print(e)
+        return 1
     except ConnectionLost as e:
         print(e)
     except (EOFError, KeyboardInterrupt):
@@ -162,7 +166,8 @@ def main():
     finally:
         conn.close()
         print('已離開')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
