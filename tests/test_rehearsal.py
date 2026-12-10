@@ -19,6 +19,7 @@ from unittest import mock
 
 from helpers import PASSWORDS, ROOT, ServerTestCase
 
+import chef_client  # noqa: E402
 import client_base  # noqa: E402
 from client_base import ConnectionLost, ServerConnection  # noqa: E402
 from server_console import ServerConsole  # noqa: E402
@@ -206,6 +207,128 @@ class TestKickUsage(ServerTestCase):
         lines = []
         ServerConsole(self.server, output=lines.append).execute('kick')
         self.assertTrue([line for line in lines if '例如 kick 6' in line], lines)
+
+
+class FakeConnection:
+    """假的伺服器連線：看訂單永遠回空清單；標記完成、刪除依序回傳 replies 裡的結果。"""
+
+    def __init__(self, replies, ctrl_c_during_change=False):
+        self.replies = list(replies)
+        self.ctrl_c_during_change = ctrl_c_during_change
+        self.ctrl_c_pending = False
+
+    def request(self, cmd, **fields):
+        if cmd == 'LIST_ORDERS':
+            return {'ok': True, 'orders': []}
+        reply = self.replies.pop(0)
+        if self.ctrl_c_during_change and reply.get('ok'):
+            self.ctrl_c_pending = True          # 送出途中按了 Ctrl+C，伺服器已經做完
+        return reply
+
+
+class TestChefReturnsToAutoRefresh(unittest.TestCase):
+    """廚師從自動刷新按 Ctrl+C 出來、標記完成或刪除成功後，自動回到自動刷新。"""
+
+    DONE = {'ok': True, 'order': {'id': 7, 'table': 3}}
+    HIDDEN = {'ok': True, 'id': 7}
+    FAILED = {'ok': False, 'error': '找不到訂單 #7'}
+
+    def run_chef(self, keys, replies, ctrl_c_during_change=False):
+        """模擬廚師依序輸入 keys，回傳自動刷新被開啟了幾次。"""
+        conn = FakeConnection(replies, ctrl_c_during_change)
+        started = []
+        # 真的自動刷新要按 Ctrl+C 才會結束；這裡換成「記一筆就結束」，等於開了又按 Ctrl+C
+        with mock.patch.object(chef_client, 'watch', side_effect=lambda refresh: started.append(1)), \
+                mock.patch('builtins.input', side_effect=keys), \
+                contextlib.redirect_stdout(io.StringIO()):
+            chef_client.ChefScreen(conn).run()
+        return len(started)
+
+    def test_mark_done_from_auto_refresh_goes_back(self):
+        self.assertEqual(self.run_chef(['4', '2', '7', '0'], [self.DONE]), 2)
+
+    def test_hide_from_auto_refresh_goes_back(self):
+        self.assertEqual(self.run_chef(['4', '3', '7', '0'], [self.HIDDEN]), 2)
+
+    def test_failure_stays_at_menu(self):
+        self.assertEqual(self.run_chef(['4', '2', '7', '0'], [self.FAILED]), 1)
+
+    def test_retry_after_failure_still_goes_back(self):
+        """編號打錯留在選單，馬上重打對的，成功後一樣回到自動刷新。"""
+        self.assertEqual(self.run_chef(['4', '2', '9', '2', '7', '0'],
+                                       [self.FAILED, self.DONE]), 2)
+
+    def test_cancel_stays_at_menu(self):
+        self.assertEqual(self.run_chef(['4', '2', '0', '0'], []), 1)
+
+    def test_not_from_auto_refresh_stays_at_menu(self):
+        self.assertEqual(self.run_chef(['2', '7', '0'], [self.DONE]), 0)
+
+    def test_ctrl_c_during_change_stays_at_menu(self):
+        self.assertEqual(self.run_chef(['4', '2', '7', '0'], [self.DONE],
+                                       ctrl_c_during_change=True), 1)
+
+def make_order(order_id, status, table=3):
+    return {'id': order_id, 'table': table, 'status': status, 'total': 120,
+            'created_at': '2026-12-10 12:{:02d}:00'.format(order_id),
+            'items': [{'id': 1, 'name': '牛肉麵', 'price': 120, 'qty': 1}]}
+
+
+class SnapshotConnection:
+    """假的伺服器連線：每次看訂單，依序回傳 snapshots 裡的一份訂單清單。"""
+
+    def __init__(self, snapshots):
+        self.snapshots = list(snapshots)
+        self.ctrl_c_pending = False
+
+    def request(self, cmd, **fields):
+        return {'ok': True, 'orders': self.snapshots.pop(0)}
+
+
+class TestChefQueue(unittest.TestCase):
+    """廚師的自動刷新只列出待製作的訂單，最早點的排最上面（像排隊一樣）。"""
+
+    def refresh(self, *snapshots):
+        screen = chef_client.ChefScreen(SnapshotConnection(snapshots))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for _ in snapshots:
+                screen.refresh()
+        return out.getvalue()
+
+    @staticmethod
+    def listed_ids(output):
+        return [line.split()[0] for line in output.splitlines() if line.startswith('#')]
+
+    def test_only_pending_oldest_first(self):
+        output = self.refresh([make_order(5, 'PAID'), make_order(3, 'PENDING'),
+                               make_order(1, 'DONE'), make_order(2, 'PENDING'),
+                               make_order(4, 'VOID')])
+        self.assertEqual(self.listed_ids(output), ['#2', '#3'])
+        self.assertIn('已完成 1 張', output)
+
+    def test_nothing_to_cook(self):
+        output = self.refresh([make_order(1, 'DONE')])
+        self.assertEqual(self.listed_ids(output), [])
+        self.assertIn('目前沒有待製作的訂單', output)
+
+    def test_voided_order_is_announced(self):
+        """正在做的訂單被櫃檯作廢：清單上不會只是默默消失，要提醒廚師。"""
+        output = self.refresh([make_order(2, 'PENDING'), make_order(3, 'PENDING')],
+                              [make_order(2, 'VOID'), make_order(3, 'PENDING')])
+        self.assertIn('訂單 #2 已作廢，不用做了', output)
+
+    def test_done_order_is_not_announced_as_voided(self):
+        output = self.refresh([make_order(2, 'PENDING')], [make_order(2, 'DONE')])
+        self.assertNotIn('已作廢', output)
+
+    def test_view_orders_still_lists_everything(self):
+        screen = chef_client.ChefScreen(SnapshotConnection(
+            [[make_order(1, 'DONE'), make_order(2, 'PENDING'), make_order(3, 'VOID')]]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            screen.show_orders()
+        self.assertEqual(self.listed_ids(out.getvalue()), ['#1', '#2', '#3'])
 
 
 if __name__ == '__main__':
