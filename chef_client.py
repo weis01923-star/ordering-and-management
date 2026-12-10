@@ -146,15 +146,18 @@ class ChefScreen:
                     return
                 else:
                     print('沒有這個選項，請重新輸入')
-                # 送出途中按了 Ctrl+C：照使用者的意思留在選單，不自動回去
-                interrupted = self.conn.ctrl_c_pending
+                # 送出途中按了 Ctrl+C：照使用者的意思留在選單，之後也不再自動回去
+                if self.conn.ctrl_c_pending:
+                    self.from_watch = False
                 remind_ctrl_c(self.conn)
-                if done and self.from_watch and not interrupted:
+                if done and self.from_watch:
                     # 從自動刷新出來標記完成或刪除，成功了就自動回去，不用再按 4
                     print('\n（回到自動刷新）')
                     self.start_watch()
             except KeyboardInterrupt:
-                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式
+                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式；
+                # 也代表想留在選單，之後做完事不會自動跳回自動刷新
+                self.from_watch = False
                 print('\n（已取消。要離開請選 0）')
 
 

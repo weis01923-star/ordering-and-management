@@ -214,14 +214,19 @@ class FakeConnection:
 
     def __init__(self, replies, ctrl_c_during_change=False):
         self.replies = list(replies)
+        # True：每次都在送出途中按 Ctrl+C；也可以給一組「第幾次送出」（從 0 算）
         self.ctrl_c_during_change = ctrl_c_during_change
+        self.changes = 0
         self.ctrl_c_pending = False
 
     def request(self, cmd, **fields):
         if cmd == 'LIST_ORDERS':
             return {'ok': True, 'orders': []}
         reply = self.replies.pop(0)
-        if self.ctrl_c_during_change and reply.get('ok'):
+        pressed = (self.ctrl_c_during_change is True
+                   or self.changes in (self.ctrl_c_during_change or ()))
+        self.changes += 1
+        if pressed and reply.get('ok'):
             self.ctrl_c_pending = True          # 送出途中按了 Ctrl+C，伺服器已經做完
         return reply
 
@@ -267,6 +272,14 @@ class TestChefReturnsToAutoRefresh(unittest.TestCase):
     def test_ctrl_c_during_change_stays_at_menu(self):
         self.assertEqual(self.run_chef(['4', '2', '7', '0'], [self.DONE],
                                        ctrl_c_during_change=True), 1)
+
+    def test_choosing_to_stay_is_remembered(self):
+        """送出途中按 Ctrl+C 選擇留在選單之後，下一次做完也不會突然跳回自動刷新。"""
+        self.assertEqual(self.run_chef(['4', '2', '7', '1', '2', '8', '0'],
+                                       [self.DONE, self.DONE], ctrl_c_during_change={0}), 1)
+
+    def test_ctrl_c_at_menu_means_stay(self):
+        self.assertEqual(self.run_chef(['4', KeyboardInterrupt(), '2', '7', '0'], [self.DONE]), 1)
 
 def make_order(order_id, status, table=3):
     return {'id': order_id, 'table': table, 'status': status, 'total': 120,

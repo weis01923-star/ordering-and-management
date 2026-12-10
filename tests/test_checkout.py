@@ -18,6 +18,7 @@ import unittest
 from helpers import ROOT, ServerTestCase
 
 from client_base import CheckedOut  # noqa: E402
+from protocol import MessageReader, encode_message  # noqa: E402
 from server import OrderServer, load_orders  # noqa: E402
 
 
@@ -66,15 +67,19 @@ class TestCheckout(CheckoutTestCase):
         self.assert_checked_out(guest, 'ORDER', items=[{'id': 2, 'qty': 1}])
         self.assertEqual(len(self.server.orders_snapshot()['orders']), before)
 
-    def test_connection_is_closed_after_checkout_reply(self):
-        guest = self.connect_customer(3)
-        self.finish(self.order(guest))
-        self.assert_checked_out(guest)
+    def test_server_closes_connection_after_checkout_reply(self):
+        """用最原始的 socket 檢查：回覆「已結帳」之後，是伺服器主動關掉連線。"""
+        sock = self.raw_socket()
+        reader = MessageReader(sock)
 
-        def table3_still_connected():
-            with self.server.conn_lock:
-                return any(c['session']['table'] == 3 for c in self.server.connections.values())
-        self.wait_until(lambda: not table3_still_connected())
+        def ask(message):
+            sock.sendall(encode_message(message))
+            return reader.read_message()
+        ask({'cmd': 'HELLO', 'role': 'customer', 'table': 3})
+        self.finish(ask({'cmd': 'ORDER', 'items': [{'id': 1, 'qty': 1}]})['order']['id'])
+        self.assertTrue(ask({'cmd': 'MY_ORDERS'})['checked_out'])
+        sock.settimeout(3)
+        self.assertEqual(sock.recv(100), b'')        # 伺服器那邊已經關閉
 
     def test_partial_payment_keeps_customer(self):
         guest = self.connect_customer(3)
@@ -124,6 +129,19 @@ class TestCheckout(CheckoutTestCase):
         self.finish(order_id)
         self.assert_checked_out(phone_a)
         self.assert_checked_out(phone_b)
+
+    def test_idle_device_at_same_table_is_logged_out(self):
+        """同桌另一台手機登入後都沒操作，這桌結帳後它也要被登出。"""
+        idle, active = self.connect_customer(3), self.connect_customer(3)
+        self.finish(self.order(active))
+        self.assert_checked_out(idle, 'ORDER', items=[{'id': 2, 'qty': 1}])
+        self.assertEqual(len(self.server.orders_snapshot()['orders']), 1)    # 沒有多出訂單
+
+    def test_device_whose_round_was_voided_is_logged_out_after_payment(self):
+        phone_a, phone_b = self.connect_customer(3), self.connect_customer(3)
+        self.connect_staff('counter').request('VOID', id=self.order(phone_a))   # 只有作廢
+        self.finish(self.order(phone_b))                                       # 之後結帳
+        self.assert_checked_out(phone_a)
 
     def test_other_tables_are_not_affected(self):
         table3, table5 = self.connect_customer(3), self.connect_customer(5)
@@ -219,9 +237,26 @@ class TestOrderFile(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_orders(self.path)
 
-    def test_old_orders_are_not_shown_to_customers(self):
-        """升級前留下的舊訂單沒有輪次：顧客查不到（廚師、櫃檯照樣看得到）。"""
-        self.write({'next_id': 2, 'orders': [self.order(1, status='DONE')]})
+    def test_old_unpaid_orders_join_a_round(self):
+        """升級前還沒結帳的舊訂單：讀檔時歸到這桌進行中的一輪，顧客重開程式看得到。"""
+        self.write({'next_id': 3, 'orders': [self.order(1, status='DONE'),
+                                              self.order(2, status='PENDING')]})
+        data = load_orders(self.path)
+        self.assertEqual([o['round'] for o in data['orders']], [1, 1])
+        self.assertEqual(data['table_rounds'], {'3': 1})
+        self.assertEqual(data['next_round'], 2)
+
+    def test_old_unpaid_order_joins_existing_open_round(self):
+        self.write({'next_id': 3, 'next_round': 5, 'table_rounds': {'3': 4},
+                    'orders': [self.order(1, status='PENDING', round=4),
+                               self.order(2, status='DONE')]})
+        data = load_orders(self.path)
+        self.assertEqual(data['orders'][1]['round'], 4)
+        self.assertEqual(data['next_round'], 5)
+
+    def test_old_paid_orders_are_not_shown_to_customers(self):
+        """升級前已經結帳的舊訂單沒有輪次：顧客查不到（廚師、櫃檯照樣看得到）。"""
+        self.write({'next_id': 2, 'orders': [self.order(1, status='PAID')]})
         for name in ('menu.json', 'accounts.json'):
             with open(os.path.join(ROOT, 'tests', 'fixtures', name), encoding='utf-8') as src, \
                     open(os.path.join(self.tmp, name), 'w', encoding='utf-8') as dst:

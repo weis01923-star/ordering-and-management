@@ -31,8 +31,9 @@ def main():
         for table, items in DEMO_ORDERS:
             conn = ServerConnection(address, connect=False)    # hello() 報到時才連線
             try:
-                conn.hello(role='customer', table=table)
-                reply = conn.request('ORDER', items=[{'id': i, 'qty': q} for i, q in items])
+                reply = conn.hello(role='customer', table=table)
+                if reply.get('ok'):
+                    reply = conn.request('ORDER', items=[{'id': i, 'qty': q} for i, q in items])
             finally:
                 conn.close()
             if reply.get('ok'):

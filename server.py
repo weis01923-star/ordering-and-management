@@ -171,7 +171,7 @@ def load_orders(path):
 
     # 輪次：一組客人從這桌第一次點餐開始，到全部結清為止，算「一輪」。
     # next_round 是下一個輪次編號；table_rounds 記每一桌目前進行中的輪次，例如 {"3": 7}。
-    # 舊的檔案沒有這兩個欄位，自動補上（舊訂單沒有輪次：顧客查不到，廚師和櫃檯照樣看得到）。
+    # 舊的檔案沒有這兩個欄位，自動補上。
     rounds = [order['round'] for order in data['orders'] if 'round' in order]
     data.setdefault('next_round', max(rounds, default=0) + 1)
     if not is_int(data['next_round']) or data['next_round'] < 1:
@@ -188,6 +188,15 @@ def load_orders(path):
         if not is_int(number) or not 1 <= number < data['next_round']:
             raise bad('table_rounds 裡 {} 號桌的輪次必須是 1–{}'.format(
                 table, data['next_round'] - 1))
+    # 升級前（或舊版程式）寫的訂單沒有輪次。還沒處理完的，歸到這桌進行中的一輪（沒有就開新的），
+    # 顧客重開程式時才看得到自己還沒結帳的訂單；已經結帳、作廢的舊訂單不分輪次，顧客查不到。
+    for order in data['orders']:
+        if 'round' not in order and order['status'] in (PENDING, DONE):
+            key = str(order['table'])
+            if key not in table_rounds:
+                table_rounds[key] = data['next_round']
+                data['next_round'] += 1
+            order['round'] = table_rounds[key]
     # 進行中的輪次一定還有沒處理完的訂單；如果沒有（例如檔案曾被舊版程式改過），
     # 就當作這一輪已經結束，免得下一組客人看到上一組的訂單
     for table, number in list(table_rounds.items()):
@@ -302,9 +311,10 @@ class OrderServer:
         self.ip_counts = collections.Counter()     # IP → 目前幾條連線
         self.next_conn_id = 1
         self.login_failures = {}                   # (IP, 角色) → {count, last, locked_until}
-        # 結帳結束的輪次：還連著的顧客下一次操作時，就知道要登出（只記在記憶體，
-        # 伺服器重開後連線都斷了，不需要保存）
-        self.paid_rounds = set()
+        # 每一桌「結帳結束」過幾次。顧客報到時記下當時的次數，之後次數變了，
+        # 就代表這桌在他登入後結帳了，下一次操作時要登出（同桌一直沒操作的手機也一樣）。
+        # 只記在記憶體：伺服器重開後連線都斷了，不需要保存。
+        self.checkouts = collections.Counter()
         self.last_warning = {}                     # 避免被攻擊時同樣的警告洗版
         self.next_warning_prune = time.monotonic() + 60
 
@@ -415,7 +425,8 @@ class OrderServer:
                 reason = None
                 session = {'id': self.next_conn_id, 'address': address,
                            'role': None, 'table': None,
-                           'round': None, 'checked_out': False,   # 顧客這一輪、是否已結帳登出
+                           # 顧客：目前這一輪、報到時這桌結帳結束過幾次、是否已結帳登出
+                           'round': None, 'checkouts': 0, 'checked_out': False,
                            'since': time.strftime('%H:%M:%S'), 'kicked': False,
                            'accepted_at': accepted_at}   # 報到期限從接受連線那一刻開始算
                 self.next_conn_id += 1
@@ -620,6 +631,7 @@ class OrderServer:
                 # 這桌還沒結清：加入同一輪（例如程式重開、同桌第二台手機）；
                 # 已經結清或還沒人點過：先不分輪次，第一次點餐時才開新的一輪
                 session['round'] = self.order_data['table_rounds'].get(str(table))
+                session['checkouts'] = self.checkouts[table]
             session['role'], session['table'] = CUSTOMER, table
         elif role in (CHEF, COUNTER):
             if not self.check_password(session, role, request.get('password')):
@@ -751,17 +763,16 @@ class OrderServer:
         return {'ok': True, 'orders': orders}
 
     def round_still_open(self, session):
-        """顧客這一輪還在進行嗎？（呼叫的人要先拿到 self.lock）
+        """這位顧客還能繼續點餐嗎？（呼叫的人要先拿到 self.lock）
 
-        - 這一輪已經結帳結束 → 回傳 False（要登出）
-        - 這一輪只是因為作廢而清空（沒有結帳）→ 默默跟上這桌目前的輪次，回傳 True
+        - 他報到之後，這桌結帳結束過 → 回傳 False（要登出）。不管他有沒有點過餐、
+          有沒有操作過，同桌的每一台都一樣
+        - 否則跟上這桌目前的輪次（例如上一輪只是因為作廢而清空），回傳 True
         """
-        current = self.order_data['table_rounds'].get(str(session['table']))
-        if session['round'] == current:
-            return True
-        if session['round'] in self.paid_rounds:
+        table = session['table']
+        if self.checkouts[table] != session['checkouts']:
             return False
-        session['round'] = current
+        session['round'] = self.order_data['table_rounds'].get(str(table))
         return True
 
     def check_out(self, session):
@@ -773,19 +784,19 @@ class OrderServer:
     def close_round_if_settled(self, order):
         """結帳或作廢之後，檢查這桌這一輪是不是全部處理完了（呼叫的人要先拿到 self.lock）。
 
-        這一輪沒有待製作、待結帳的訂單 → 這一輪結束，回傳 (輪次, 有沒有結帳過)；
-        還沒處理完 → 回傳 (None, False)。
+        這一輪沒有待製作、待結帳的訂單 → 這一輪結束；有結帳過的話回傳 True（全部結清）。
+        還沒處理完、或只是作廢清空 → 回傳 False。
         """
         key = str(order['table'])
         current = self.order_data['table_rounds'].get(key)
         if current is None or order.get('round') != current:
-            return None, False
+            return False
         same_round = [o for o in self.order_data['orders']
                       if o['table'] == order['table'] and o.get('round') == current]
         if any(o['status'] in (PENDING, DONE) for o in same_round):
-            return None, False
+            return False
         del self.order_data['table_rounds'][key]
-        return current, any(o['status'] == PAID for o in same_round)
+        return any(o['status'] == PAID for o in same_round)
 
     def cmd_list_orders(self, request, session):
         """LIST_ORDERS：廚師、櫃檯看訂單（自己刪除過的不會出現）。"""
@@ -833,13 +844,13 @@ class OrderServer:
             backup = copy.deepcopy(self.order_data)
             order['status'] = new_status
             order[time_field] = now_text()
-            closed_round, paid = None, False
+            paid = False
             if new_status in (PAID, VOID):
-                closed_round, paid = self.close_round_if_settled(order)
+                paid = self.close_round_if_settled(order)
             self.save_orders(backup)
             if paid:
-                # 存檔成功才算數：還連著的顧客下一次操作時會被登出
-                self.paid_rounds.add(closed_round)
+                # 存檔成功才算數：這桌還連著的顧客下一次操作時會被登出
+                self.checkouts[order['table']] += 1
             result = copy.deepcopy(order)
         log.info('%s 將訂單 #%d（%d 號桌，%d 元）%s', who(session), order_id,
                  result['table'], result['total'], verb)
