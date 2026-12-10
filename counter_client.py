@@ -39,6 +39,17 @@ def summary(reply):
         pending, done, reply['paid_total'])
 
 
+def show_result(reply, success_text):
+    """印出結帳或作廢的結果；整桌結清時多提醒一行。"""
+    if not reply.get('ok'):
+        print('失敗：{}'.format(reply.get('error')))
+        return
+    print(success_text)
+    if reply.get('table_settled'):
+        print('{} 號桌這一輪已全部結清（顧客端下一次操作時會自動登出）'.format(
+            reply['order']['table']))
+
+
 class CounterScreen:
 
     def __init__(self, conn):
@@ -78,9 +89,9 @@ class CounterScreen:
         if not ask_yes_no('確定收款結帳？(y/n)> '):
             print('已取消')
             return
-        change_request(self.conn, 'PAY', lambda reply: print(
-            '訂單 #{} 已結帳，收款 {} 元'.format(order_id, reply['order']['total'])
-            if reply.get('ok') else '失敗：{}'.format(reply.get('error'))), id=order_id)
+        change_request(self.conn, 'PAY', lambda reply: show_result(
+            reply, '訂單 #{} 已結帳，收款 {} 元'.format(
+                order_id, reply['order']['total']) if reply.get('ok') else ''), id=order_id)
 
     def void(self):
         order_id = ask_order_id('要作廢的訂單編號（0 = 取消）> ')
@@ -96,9 +107,8 @@ class CounterScreen:
         if not ask_yes_no('確定作廢？(y/n)> '):
             print('已取消')
             return
-        change_request(self.conn, 'VOID', lambda reply: print(
-            '訂單 #{} 已作廢'.format(order_id)
-            if reply.get('ok') else '失敗：{}'.format(reply.get('error'))), id=order_id)
+        change_request(self.conn, 'VOID', lambda reply: show_result(
+            reply, '訂單 #{} 已作廢'.format(order_id)), id=order_id)
 
     def hide(self):
         order_id = ask_order_id('要從畫面刪除的訂單編號（0 = 取消）> ')

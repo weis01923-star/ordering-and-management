@@ -9,6 +9,7 @@ import unittest
 
 from helpers import ServerTestCase
 
+from client_base import CheckedOut
 from protocol import DONE, PAID, PENDING, VOID
 from server import OrderServer
 
@@ -47,7 +48,8 @@ class TestStaffLogin(ServerTestCase):
 class TestOrderFlow(ServerTestCase):
 
     def test_full_flow(self):
-        """顧客點餐 → 廚師完成 → 櫃檯結帳，三方都看得到最新狀態。"""
+        """顧客點餐 → 廚師完成 → 櫃檯結帳。結帳前三方都看得到最新狀態；
+        結帳後這桌全部結清，顧客被登出（結帳後就不能再用）。"""
         customer = self.connect_customer(3)
         order_id = customer.request('ORDER', items=[{'id': 1, 'qty': 2}])['order']['id']
         chef = self.connect_staff('chef')
@@ -59,8 +61,11 @@ class TestOrderFlow(ServerTestCase):
 
         reply = counter.request('PAY', id=order_id)
         self.assertEqual(reply['order']['status'], PAID)
+        self.assertTrue(reply['table_settled'])
         self.assertEqual(counter.request('LIST_ORDERS')['paid_total'], 240)
-        self.assertEqual(customer.request('MY_ORDERS')['orders'][0]['status'], PAID)
+        self.assertEqual(counter.request('LIST_ORDERS')['orders'][0]['status'], PAID)
+        with self.assertRaises(CheckedOut):
+            customer.request('MY_ORDERS')
 
     def test_cannot_skip_steps(self):
         order_id = self.place_order()

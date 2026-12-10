@@ -28,6 +28,10 @@ class CannotConnect(ConnectionLost):
     """連不上伺服器（伺服器沒開、IP 或埠號錯、被防火牆擋住）。"""
 
 
+class CheckedOut(Exception):
+    """這桌已經結帳完成，伺服器不再接受這位顧客的操作（連線也已經關閉）。"""
+
+
 # 客戶端分不出斷線的原因（被踢、伺服器關閉、網路問題看起來都一樣），所以列出可能的原因，
 # 不顯示作業系統的原始錯誤（例如 Windows 的 [WinError 10053]），使用者看不懂。
 LOST_MESSAGE = '和伺服器的連線中斷了（可能是被伺服器中斷連線、伺服器已關閉，或網路斷線）'
@@ -88,6 +92,10 @@ class ServerConnection:
         message.update(fields)
         with capture_ctrl_c() as ctrl_c:
             reply = self._exchange(message)
+        if reply.get('checked_out'):
+            # 結帳後伺服器會關掉這條連線；不管途中有沒有按 Ctrl+C，都直接結束點餐
+            self.close()
+            raise CheckedOut(reply.get('error', '這桌已經結帳完成'))
         if ctrl_c.pressed:
             self.handle_ctrl_c(cmd, reply, ctrl_c.previous)
         return reply

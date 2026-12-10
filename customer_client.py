@@ -13,8 +13,8 @@
 import sys
 
 import zen_utils
-from client_base import (CannotConnect, ConnectionLost, ServerConnection, ask_int, ask_yes_no,
-                         change_request, print_table, remind_ctrl_c)
+from client_base import (CannotConnect, CheckedOut, ConnectionLost, ServerConnection, ask_int,
+                         ask_yes_no, change_request, print_table, remind_ctrl_c)
 from protocol import (MAX_ITEMS_PER_ORDER, MAX_QTY, MAX_TABLE, MIN_QTY, MIN_TABLE,
                       STATUS_LABELS, describe_items)
 
@@ -222,6 +222,8 @@ def main():
     except CannotConnect as e:
         print(e)
         return 1
+    except CheckedOut as e:
+        print(e)                       # 櫃檯已經把這桌結清：這組客人的點餐結束
     except ConnectionLost as e:
         print(e)
     except (EOFError, KeyboardInterrupt):

@@ -26,11 +26,11 @@
                                      廚師／櫃檯：role="chef"/"counter",
                                      password=密碼
     ORDER       顧客                 items=[{"id": 菜品編號, "qty": 數量}]      order
-    MY_ORDERS   顧客                 （無）                                   orders
+    MY_ORDERS   顧客                 （無）                                   orders（只有這桌這一輪的）
     LIST_ORDERS 廚師、櫃檯            （無）                                   orders（櫃檯另有 paid_total）
     MARK_DONE   廚師                 id=訂單編號                               order
-    PAY         櫃檯                 id=訂單編號                               order
-    VOID        櫃檯                 id=訂單編號                               order
+    PAY         櫃檯                 id=訂單編號                               order, table_settled
+    VOID        櫃檯                 id=訂單編號                               order, table_settled
     HIDE        廚師、櫃檯            id=訂單編號                               id
 
 每條連線要先用 HELLO 報身分，伺服器才會讓它用該角色的指令。
@@ -38,6 +38,11 @@
 ORDER 的每個品項可以再附上顧客確認時看到的 "name" 和 "price"。
 如果菜單在這之間被改了，伺服器會回覆 {"ok": false, "menu_changed": true, "error": "..."}，
 客戶端就重新顯示最新的明細，請顧客再確認一次，避免「看到 120 元、卻被收 130 元」。
+
+「一輪」= 一組客人從這桌第一次點餐開始，到全部結清（沒有待製作、待結帳的訂單，
+而且至少結帳過一張）為止。顧客的 MY_ORDERS 只看得到這一輪，看不到上一組客人的訂單。
+結清時 PAY／VOID 的回覆會帶 "table_settled": true；之後這桌顧客的下一個請求會收到
+{"ok": false, "checked_out": true, "error": "..."}，伺服器回覆後就關閉那條連線。
 """
 
 import json
