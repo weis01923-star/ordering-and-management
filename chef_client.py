@@ -155,9 +155,8 @@ class ChefScreen:
                     print('\n（回到自動刷新）')
                     self.start_watch()
             except KeyboardInterrupt:
-                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式；
-                # 也代表想留在選單，之後做完事不會自動跳回自動刷新
-                self.from_watch = False
+                # 在選單或操作途中按 Ctrl+C：取消目前的動作，不會直接關掉程式。
+                # 不改變「做完要不要回自動刷新」：離開自動刷新時多按一次也不影響
                 print('\n（已取消。要離開請選 0）')
 
 

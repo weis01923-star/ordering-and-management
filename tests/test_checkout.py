@@ -220,6 +220,16 @@ class TestOrderFile(unittest.TestCase):
                                self.order(2, status='PENDING', round=2, table=5)]})
         self.assertEqual(load_orders(self.path)['table_rounds'], {'5': 2})
 
+    def test_old_version_edits_do_not_reopen_previous_round(self):
+        """新版寫的檔案被舊版改過：上一組已經結帳，下一組在舊版點的單沒有輪次。
+        讀檔時要先結束舊的一輪，再替新訂單開新的一輪，下一組才看不到上一組。"""
+        self.write({'next_id': 3, 'next_round': 6, 'table_rounds': {'3': 5},
+                    'orders': [self.order(1, status='PAID', round=5),
+                               self.order(2, status='PENDING')]})
+        data = load_orders(self.path)
+        self.assertEqual(data['table_rounds'], {'3': 6})
+        self.assertEqual([o.get('round') for o in data['orders']], [5, 6])
+
     def test_bad_round_values_are_rejected(self):
         bad_files = [
             {'next_id': 2, 'orders': [self.order(1, round='x')]},

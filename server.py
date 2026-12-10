@@ -188,8 +188,15 @@ def load_orders(path):
         if not is_int(number) or not 1 <= number < data['next_round']:
             raise bad('table_rounds 裡 {} 號桌的輪次必須是 1–{}'.format(
                 table, data['next_round'] - 1))
-    # 升級前（或舊版程式）寫的訂單沒有輪次。還沒處理完的，歸到這桌進行中的一輪（沒有就開新的），
-    # 顧客重開程式時才看得到自己還沒結帳的訂單；已經結帳、作廢的舊訂單不分輪次，顧客查不到。
+    # 1. 進行中的輪次一定還有沒處理完的訂單；如果沒有（例如檔案曾被舊版程式改過），
+    #    就當作這一輪已經結束，免得下一組客人看到上一組的訂單
+    for table, number in list(table_rounds.items()):
+        if not any(order['table'] == int(table) and order.get('round') == number
+                   and order['status'] in (PENDING, DONE) for order in data['orders']):
+            del table_rounds[table]
+    # 2. 升級前（或舊版程式）寫的訂單沒有輪次。還沒處理完的，歸到這桌進行中的一輪（沒有就開新的），
+    #    顧客重開程式時才看得到自己還沒結帳的訂單；已經結帳、作廢的舊訂單不分輪次，顧客查不到。
+    #    一定要在第 1 步之後：不然會被歸到上一組已經結清的那一輪，下一組就看得到上一組的訂單。
     for order in data['orders']:
         if 'round' not in order and order['status'] in (PENDING, DONE):
             key = str(order['table'])
@@ -197,12 +204,6 @@ def load_orders(path):
                 table_rounds[key] = data['next_round']
                 data['next_round'] += 1
             order['round'] = table_rounds[key]
-    # 進行中的輪次一定還有沒處理完的訂單；如果沒有（例如檔案曾被舊版程式改過），
-    # 就當作這一輪已經結束，免得下一組客人看到上一組的訂單
-    for table, number in list(table_rounds.items()):
-        if not any(order['table'] == int(table) and order.get('round') == number
-                   and order['status'] in (PENDING, DONE) for order in data['orders']):
-            del table_rounds[table]
     return data
 
 

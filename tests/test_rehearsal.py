@@ -278,8 +278,9 @@ class TestChefReturnsToAutoRefresh(unittest.TestCase):
         self.assertEqual(self.run_chef(['4', '2', '7', '1', '2', '8', '0'],
                                        [self.DONE, self.DONE], ctrl_c_during_change={0}), 1)
 
-    def test_ctrl_c_at_menu_means_stay(self):
-        self.assertEqual(self.run_chef(['4', KeyboardInterrupt(), '2', '7', '0'], [self.DONE]), 1)
+    def test_extra_ctrl_c_at_menu_keeps_auto_return(self):
+        """離開自動刷新時多按了一次 Ctrl+C（落在選單上）：做完事照樣回到自動刷新。"""
+        self.assertEqual(self.run_chef(['4', KeyboardInterrupt(), '2', '7', '0'], [self.DONE]), 2)
 
 def make_order(order_id, status, table=3):
     return {'id': order_id, 'table': table, 'status': status, 'total': 120,
