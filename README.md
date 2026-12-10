@@ -66,7 +66,7 @@
 
 ### 安裝
 
-1. 在 GitHub 頁面按 **Code** → **Download ZIP** 解壓縮（建議放在不會被 OneDrive 同步的資料夾）
+1. 在 GitHub 頁面（https://github.com/weis01923-star/ordering-and-management）按 **Code** → **Download ZIP** 解壓縮（建議放在不會被 OneDrive 同步的資料夾）
 2. 在資料夾開啟終端機，每個程式開一個視窗：
 
 ```
