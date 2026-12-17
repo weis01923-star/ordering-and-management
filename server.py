@@ -15,7 +15,9 @@ import copy
 import hmac
 import json
 import logging
+import logging.handlers
 import os
+import queue
 import signal
 import socket
 import sys
@@ -45,6 +47,7 @@ SEND_TIMEOUT = 10              # 回覆對方時最多等幾秒（對方一直�
 MAX_LOGIN_FAILURES = 5         # 同一台電腦、同一個角色，密碼連續錯幾次就封鎖
 LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
 LOG_MAX_BYTES_PER_DAY = 10 * 1024 * 1024   # 每天的紀錄檔最多 10 MB，被攻擊時才不會塞爆硬碟
+LOG_QUEUE_SIZE = 10000   # 畫面或檔案暫時寫不出去時，最多先排隊幾筆紀錄
 IDLE_POLL = 0.5                # 等訊息的連線每幾秒醒來一次，看看要不要關閉、有沒有被踢
 MAX_PRICE = 99999              # 菜品價格上限
 TIME_FORMAT = '%Y-%m-%d %H:%M:%S'   # 訂單裡的時間格式
@@ -1140,17 +1143,142 @@ class DailyFileHandler(logging.Handler):
         super().close()
 
 
-def setup_logging():
-    """log 同時印在畫面上，也存到每天一個的紀錄檔（logs/ 資料夾）。回傳控制畫面輸出的開關。"""
+class DroppingQueueHandler(logging.handlers.QueueHandler):
+    """寫紀錄的執行緒只把紀錄放進排隊區就回去工作，不用等畫面或檔案真的寫完。
+
+    為什麼：Windows 命令視窗被滑鼠點到時會進入「選取模式」，這時印到畫面上的東西會卡住。
+    如果處理請求的執行緒直接印，就會卡在那裡，而且其他執行緒也要排隊等著印，整台伺服器就停了。
+    排隊區滿了（畫面卡很久）就先略過，空出來之後補一行「略過了幾筆」，記憶體不會一直增加。
+    """
+
+    def __init__(self, log_queue):
+        super().__init__(log_queue)
+        self.dropped = 0
+
+    def enqueue(self, record):
+        # logging 呼叫這裡時已經上鎖；put_nowait 不會等，所以不會卡住
+        try:
+            if self.dropped:
+                self.queue.put_nowait(logging.makeLogRecord({
+                    'name': record.name, 'levelno': logging.WARNING, 'levelname': 'WARNING',
+                    'msg': '（紀錄太多、來不及寫，略過了 {} 筆）'.format(self.dropped)}))
+                self.dropped = 0
+            self.queue.put_nowait(record)
+        except queue.Full:
+            self.dropped += 1
+
+
+class LogWriter(threading.Thread):
+    """專門把排隊區的紀錄寫到畫面（或檔案）的執行緒。畫面卡住時只有它在等，伺服器照常服務。"""
+
+    def __init__(self, log_queue, handler):
+        super().__init__(name='log-writer', daemon=True)
+        self.log_queue = log_queue
+        self.handler = handler
+
+    def run(self):
+        while True:
+            record = self.log_queue.get()
+            if record is None:              # stop() 放進來的結束記號
+                return
+            self.handler.handle(record)
+
+    def stop(self, timeout):
+        """把排隊中的紀錄寫完再結束；寫不出去（畫面卡住）的話，最多等 timeout 秒。
+        回傳有沒有寫完。"""
+        try:
+            self.log_queue.put(None, timeout=timeout)
+        except queue.Full:
+            return False
+        self.join(timeout)
+        return not self.is_alive()
+
+
+_log_pipes = []      # setup_logging() 建立的 (logger, 排隊處理器, 寫紀錄的執行緒)
+_log_stuck = False   # 結束時有沒有紀錄卡住寫不完（例如畫面卡住）
+
+
+def setup_logging(screen=None, log_dir=LOG_DIR, queue_size=LOG_QUEUE_SIZE, logger=None):
+    """log 同時印在畫面上，也存到每天一個的紀錄檔（logs/ 資料夾）。回傳控制畫面輸出的開關。
+
+    畫面和檔案各有自己的排隊區和寫紀錄的執行緒：畫面卡住時，檔案照常記錄，伺服器也照常服務。
+    screen、log_dir、logger 是給測試用的（預設：印到 stderr、logs 資料夾、最上層的 logger）。
+    """
     switch = ScreenSwitch()
-    screen = logging.StreamHandler()
-    screen.addFilter(switch)
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s [%(levelname)s] %(message)s',
-        handlers=[screen, DailyFileHandler(LOG_DIR, LOG_MAX_BYTES_PER_DAY)],
-    )
+    screen_handler = logging.StreamHandler(screen)
+    screen_handler.addFilter(switch)
+    file_handler = DailyFileHandler(log_dir, LOG_MAX_BYTES_PER_DAY)   # 開不了檔會在這裡丟出 OSError
+    formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
+    logger = logger if logger is not None else logging.getLogger()
+    logger.setLevel(logging.INFO)
+    for target in (screen_handler, file_handler):
+        target.setFormatter(formatter)
+        log_queue = queue.Queue(maxsize=queue_size)
+        writer = LogWriter(log_queue, target)
+        writer.start()
+        queue_handler = DroppingQueueHandler(log_queue)
+        logger.addHandler(queue_handler)
+        _log_pipes.append((logger, queue_handler, writer))
     return switch
+
+
+def stop_logging(timeout=2):
+    """把排隊中的紀錄寫完、關閉畫面和檔案（伺服器結束前呼叫）。畫面卡住的話最多等 timeout 秒。
+    回傳是不是全部寫完。"""
+    global _log_stuck
+    all_done = True
+    while _log_pipes:
+        logger, queue_handler, writer = _log_pipes.pop()
+        logger.removeHandler(queue_handler)
+        if writer.stop(timeout):
+            writer.handler.close()
+        else:
+            all_done = False        # 這個寫紀錄的執行緒卡在畫面上：不關它，結束時也不等它
+    if not all_done:
+        _log_stuck = True
+    return all_done
+
+
+ENABLE_QUICK_EDIT_MODE = 0x0040     # Windows 命令視窗的「快速編輯」：滑鼠一點就進入選取模式
+ENABLE_EXTENDED_FLAGS = 0x0080      # 要一起設定這個，Windows 才會套用上面那個設定
+
+
+def without_quick_edit(mode):
+    """把命令視窗的設定值改成「關掉快速編輯」，其他設定不變。"""
+    return (mode | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+
+
+def disable_quick_edit():
+    """Windows：關掉伺服器命令視窗的「快速編輯（選取）模式」，回傳 (還原用的函式, 有沒有改)。
+
+    滑鼠點到命令視窗時，Windows 會進入選取模式（標題出現「選取」），畫面輸出會暫停。
+    關掉之後就不會因為點到視窗而卡住畫面。不是 Windows、或不是一般的命令視窗
+    （例如輸入被導向檔案）就什麼都不做。用 Python 內建的 ctypes 呼叫 Windows 的設定功能。
+    """
+    def nothing():
+        pass
+    if os.name != 'nt':
+        return nothing, False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        handle = kernel32.GetStdHandle(-10 & 0xFFFFFFFF)      # STD_INPUT_HANDLE（鍵盤輸入）
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return nothing, False
+        original = mode.value
+        if original & ENABLE_QUICK_EDIT_MODE == 0:
+            return nothing, False                            # 本來就沒開
+        if not kernel32.SetConsoleMode(handle, without_quick_edit(original)):
+            return nothing, False
+        return (lambda: kernel32.SetConsoleMode(handle, original)), True
+    except Exception:            # 任何問題都不影響伺服器啟動
+        return nothing, False
 
 
 def main():
@@ -1164,12 +1292,16 @@ def main():
     except RuntimeError as e:
         print('錯誤：{}'.format(e), file=sys.stderr)
         return 1
+    restore_console = None
     try:
         try:
             switch = setup_logging()
         except OSError as e:
             print('錯誤：無法開啟 log 檔（紀錄檔資料夾 {}）：{}'.format(LOG_DIR, e), file=sys.stderr)
             return 1
+        restore_console, changed = disable_quick_edit()
+        if changed:
+            log.info('已關閉這個視窗的滑鼠選取功能，避免點到視窗時畫面卡住（伺服器關閉後會恢復）')
         try:
             server = OrderServer()
         except Exception as e:     # 資料檔格式錯誤（ValueError）、讀不到檔案（OSError）等
@@ -1186,10 +1318,15 @@ def main():
             # 程式完全結束後作業系統才會釋放鎖，所以不會有另一個伺服器同時寫入；
             # 存檔是「先寫暫存檔再替換」，就算被中斷，訂單檔也不會只剩半份。
             log.error('為了保護資料，不放開資料夾鎖，直接結束程式')
-            logging.shutdown()
+            stop_logging()
+            if restore_console is not None:
+                restore_console()
             os._exit(1)
         return 0
     finally:
+        stop_logging()             # 把排隊中的紀錄寫完再結束
+        if restore_console is not None:
+            restore_console()
         data_lock.close()          # 最後才放開資料夾鎖
 
 
@@ -1222,4 +1359,9 @@ def run_server(server, listener, switch, console_class):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    exit_code = main()
+    if _log_stuck:
+        # 畫面卡住、還有紀錄印不出來：訂單和紀錄檔都已經存好了，直接結束，
+        # 不然 Python 結束前會一直等畫面（就是「打 quit 卻關不掉」）
+        os._exit(exit_code)
+    sys.exit(exit_code)
