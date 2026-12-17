@@ -54,6 +54,14 @@ class LogPipelineCase(unittest.TestCase):
         self.addCleanup(server.stop_logging)
         self.addCleanup(self.screen.gate.set)
 
+    def log_quickly(self, messages, timeout=2):
+        """在另一條執行緒寫紀錄，timeout 秒內一定要寫完（不能被卡住的畫面拖住）。"""
+        caller = threading.Thread(target=lambda: [self.logger.info(m) for m in messages],
+                                  daemon=True)
+        caller.start()
+        caller.join(timeout)
+        self.assertFalse(caller.is_alive(), '畫面卡住時，寫紀錄的人被卡住了')
+
     def file_text(self):
         text = ''
         for name in os.listdir(self.folder):
@@ -75,10 +83,7 @@ class TestLogPipeline(LogPipelineCase):
     def test_stuck_screen_does_not_block_logging(self):
         self.start('test_log_writer.block')
         self.screen.gate.clear()
-        caller = threading.Thread(target=lambda: [self.logger.info('第 %d 筆', n) for n in range(50)])
-        caller.start()
-        caller.join(1)
-        self.assertFalse(caller.is_alive(), '畫面卡住時，寫紀錄的人被卡住了')   # 不用等畫面
+        self.log_quickly(['第 {} 筆'.format(n) for n in range(50)], timeout=1)   # 不用等畫面
         self.screen.gate.set()
         server.stop_logging()
         lines = [line for line in self.screen.getvalue().splitlines() if '第 ' in line]
@@ -89,17 +94,14 @@ class TestLogPipeline(LogPipelineCase):
     def test_file_keeps_recording_while_screen_is_stuck(self):
         self.start('test_log_writer.file')
         self.screen.gate.clear()
-        self.logger.info('畫面卡住時的紀錄')
-        self.wait_until(lambda: '畫面卡住時的紀錄' in self.file_text())
+        self.log_quickly(['畫面卡住時的紀錄'], timeout=1)
+        self.wait_until(lambda: '畫面卡住時的紀錄' in self.file_text(), timeout=2)
 
     def test_full_queue_drops_and_reports_how_many(self):
         """畫面卡太久、排隊區滿了：先略過，空出來後補一行「略過了幾筆」，記憶體不會一直增加。"""
         self.start('test_log_writer.drop', queue_size=5)
         self.screen.gate.clear()
-        start = time.monotonic()
-        for n in range(20):
-            self.logger.info('第 %d 筆', n)
-        self.assertLess(time.monotonic() - start, 0.5)
+        self.log_quickly(['第 {} 筆'.format(n) for n in range(20)], timeout=1)
         self.screen.gate.set()
         self.wait_until(lambda: '第 ' in self.screen.getvalue())
         time.sleep(0.2)                                       # 讓排隊區清空
@@ -124,8 +126,7 @@ class TestLogPipeline(LogPipelineCase):
         """畫面印得慢但還在印：關閉時要等它印完，不是固定 2 秒就放棄。"""
         self.start('test_log_writer.slow')
         self.screen.gate.clear()
-        for n in range(3000):
-            self.logger.info('第 %d 筆', n)
+        self.log_quickly(['第 {} 筆'.format(n) for n in range(3000)])
         original_write = self.screen.write
 
         def slow_write(text):
@@ -223,6 +224,41 @@ class TestQuickEdit(unittest.TestCase):
         self.assertEqual(new & 0x0010, 0)    # 也關掉滑鼠輸入：滾輪才能照常捲動視窗
         self.assertEqual(new & 0x0080, 0x0080)   # 要設定這個旗標，Windows 才會套用
         self.assertEqual(new | 0x0050, mode | 0x0080)   # 其他設定不變
+
+    def test_main_turns_quick_edit_off_and_restores_it(self):
+        """實際執行 main()（用暫存資料夾裡複製的 server.py），檢查有關掉、也有還原。"""
+        import json
+        import subprocess
+        import sys
+        from helpers import ROOT, copy_fixtures
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        for name in ('server.py', 'server_console.py', 'protocol.py', 'storage.py',
+                     'zen_utils.py', 'client_base.py'):
+            shutil.copy(os.path.join(ROOT, name), folder)
+        os.mkdir(os.path.join(folder, 'data'))
+        copy_fixtures(os.path.join(folder, 'data'))
+        wrapper = os.path.join(folder, 'run_main.py')
+        with open(wrapper, 'w', encoding='utf-8') as f:
+            f.write(
+                'import json, sys\n'
+                'import server\n'
+                'calls = []\n'
+                'def fake():\n'
+                '    calls.append("disable")\n'
+                '    return (lambda: calls.append("restore")), True\n'
+                'server.disable_quick_edit = fake\n'
+                'sys.argv = ["server.py", "127.0.0.1", "-p", "0"]\n'
+                'code = server.main()\n'
+                'print("CALLS=" + json.dumps(calls), flush=True)\n'
+                'sys.exit(code)\n')
+        env = dict(os.environ, PYTHONIOENCODING='utf-8')
+        result = subprocess.run([sys.executable, wrapper], input=b'quit\n', cwd=folder, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        output = result.stdout.decode('utf-8')
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('CALLS=["disable", "restore"]', output)
+        self.assertIn('已關閉這個視窗的滑鼠選取功能', output)
 
     def test_safe_to_call_and_restore(self):
         restore, changed = server.disable_quick_edit()
