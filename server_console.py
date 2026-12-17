@@ -142,7 +142,7 @@ class ServerConsole:
     def cmd_pause(self, args):
         if self.screen_switch is not None:
             self.screen_switch.enabled = False
-        self.out('已暫停在畫面上顯示 log（logs 資料夾裡的紀錄檔照常記錄），輸入 resume 恢復')
+        self.out('已暫停在畫面上顯示 log（logs 資料夾裡的紀錄檔照常記錄，今天已滿 10 MB 時除外），輸入 resume 恢復')
 
     def cmd_resume(self, args):
         if self.screen_switch is not None:

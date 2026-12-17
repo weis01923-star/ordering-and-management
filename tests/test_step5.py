@@ -222,7 +222,7 @@ class TestServerProgram(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_log_file_that_cannot_be_opened(self):
-        with open(os.path.join(self.tmp, 'logs'), 'w') as f:   # 故意讓紀錄檔資料夾開不了
+        with open(os.path.join(self.tmp, 'logs'), 'w', encoding='utf-8') as f:   # 故意讓紀錄檔資料夾開不了
             f.write('這是檔案，不是資料夾')
         output, code = self.run_server_in(self.tmp, 0)
         self.assertIn('無法開啟 log 檔', output)

@@ -1058,9 +1058,12 @@ class DailyFileHandler(logging.Handler):
     - 同一天重開伺服器，接在原本的檔案後面寫，不會蓋掉
     - 每天最多寫 max_bytes：超過就在檔案裡留一行說明，當天後面的只顯示在畫面上，
       避免有人一直送請求、讓紀錄檔把硬碟塞爆（隔天恢復）
+    - 半夜換檔時新檔案開不了（例如硬碟滿了）：提醒一次，當天的紀錄只顯示在畫面上
     - 舊的檔案全部保留，不會自動刪除
     logging 在呼叫 emit() 時已經幫忙上鎖，多條執行緒同時寫紀錄也不會互相干擾。
     """
+
+    NOTE = '今天的紀錄已經超過'      # 說明那一行的開頭，重開時用來認出「今天已經滿了」
 
     def __init__(self, folder, max_bytes):
         super().__init__()
@@ -1068,24 +1071,44 @@ class DailyFileHandler(logging.Handler):
         self.max_bytes = max_bytes
         self.stream = None
         self.day = None
-        os.makedirs(folder, exist_ok=True)
-        # 啟動時就開好今天的檔案：開不了要馬上知道（main() 會顯示錯誤並停止）
-        self._open(time.strftime('%Y-%m-%d'))
+        self.size = 0
+        self.full = False
+        self.closed = False
+        # 啟動時就開好今天的檔案：開不了要馬上知道（丟出 OSError，main() 會顯示錯誤並停止）
+        self._open(time.strftime('%Y-%m-%d'), at_startup=True)
 
     def path_for(self, day):
         return os.path.join(self.folder, 'server-{}.log'.format(day))
 
-    def _open(self, day):
+    def _open(self, day, at_startup=False):
         if self.stream is not None:
             self.stream.close()
             self.stream = None
-        path = self.path_for(day)
-        self.stream = open(path, 'a', encoding='utf-8')
         self.day = day
-        self.size = os.path.getsize(path)
-        self.full = self.size >= self.max_bytes
+        path = self.path_for(day)
+        try:
+            os.makedirs(self.folder, exist_ok=True)   # 資料夾被搬走、刪掉的話重新建立
+            # newline='\n'：Windows 也只寫一個位元組的換行，算出來的大小才跟檔案一樣
+            self.stream = open(path, 'a', encoding='utf-8', newline='\n')
+            self.size = os.path.getsize(path)
+        except OSError as e:
+            if at_startup:
+                raise
+            self.full = True        # 當天只顯示在畫面上，不要每筆紀錄都重試、印錯誤
+            sys.stderr.write('（無法開啟今天的紀錄檔 {}：{}；今天的紀錄只顯示在畫面上）\n'.format(path, e))
+            return
+        self.full = self.size >= self.max_bytes or self._ends_with_note(path)
+
+    def _ends_with_note(self, path):
+        """檔案最後一行是不是「已經超過上限」的說明（同一天重開時，不要再多寫）。"""
+        with open(path, 'rb') as f:
+            f.seek(max(0, self.size - 400))
+            tail = f.read().decode('utf-8', errors='ignore').rstrip('\n')
+        return tail.rsplit('\n', 1)[-1].startswith('（' + self.NOTE)
 
     def emit(self, record):
+        if self.closed:
+            return                  # 伺服器已經關閉紀錄檔：晚到的紀錄安靜略過
         try:
             day = time.strftime('%Y-%m-%d', time.localtime(record.created))
             if day != self.day:
@@ -1095,8 +1118,8 @@ class DailyFileHandler(logging.Handler):
             text = self.format(record) + '\n'
             size = len(text.encode('utf-8'))
             if self.size + size > self.max_bytes:
-                text = ('（今天的紀錄已經超過 {} MB 上限，之後的紀錄只顯示在畫面上；'
-                        '明天會開新的檔案）\n').format(self.max_bytes // (1024 * 1024))
+                text = '（{} {} MB 上限，之後的紀錄只顯示在畫面上；明天會開新的檔案）\n'.format(
+                    self.NOTE, self.max_bytes // (1024 * 1024))
                 size = len(text.encode('utf-8'))
                 self.full = True
             self.stream.write(text)
@@ -1108,6 +1131,7 @@ class DailyFileHandler(logging.Handler):
     def close(self):
         self.acquire()
         try:
+            self.closed = True
             if self.stream is not None:
                 self.stream.close()
                 self.stream = None
