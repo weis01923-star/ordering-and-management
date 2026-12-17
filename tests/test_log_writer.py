@@ -31,7 +31,8 @@ class StuckScreen(io.StringIO):
         self.gate.set()
 
     def write(self, text):
-        self.gate.wait()
+        # 最多卡 5 秒：程式改壞的話，測試會失敗，而不是整個測試一直卡住
+        self.gate.wait(5)
         return super().write(text)
 
 
@@ -74,10 +75,10 @@ class TestLogPipeline(LogPipelineCase):
     def test_stuck_screen_does_not_block_logging(self):
         self.start('test_log_writer.block')
         self.screen.gate.clear()
-        start = time.monotonic()
-        for n in range(50):
-            self.logger.info('第 %d 筆', n)
-        self.assertLess(time.monotonic() - start, 0.5)        # 寫紀錄的人不用等畫面
+        caller = threading.Thread(target=lambda: [self.logger.info('第 %d 筆', n) for n in range(50)])
+        caller.start()
+        caller.join(1)
+        self.assertFalse(caller.is_alive(), '畫面卡住時，寫紀錄的人被卡住了')   # 不用等畫面
         self.screen.gate.set()
         server.stop_logging()
         lines = [line for line in self.screen.getvalue().splitlines() if '第 ' in line]
@@ -118,6 +119,22 @@ class TestLogPipeline(LogPipelineCase):
         start = time.monotonic()
         server.stop_logging(timeout=0.3)
         self.assertLess(time.monotonic() - start, 1.5)
+
+    def test_stop_waits_while_slow_screen_is_still_printing(self):
+        """畫面印得慢但還在印：關閉時要等它印完，不是固定 2 秒就放棄。"""
+        self.start('test_log_writer.slow')
+        self.screen.gate.clear()
+        for n in range(3000):
+            self.logger.info('第 %d 筆', n)
+        original_write = self.screen.write
+
+        def slow_write(text):
+            time.sleep(0.001)
+            return original_write(text)
+        self.screen.write = slow_write
+        self.screen.gate.set()
+        self.assertTrue(server.stop_logging(timeout=0.3))
+        self.assertIn('第 2999 筆', self.screen.getvalue())
 
     def test_pause_still_hides_screen_output(self):
         self.start('test_log_writer.pause')
@@ -185,10 +202,14 @@ class TestQuitWhileScreenIsStuck(unittest.TestCase):
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             self.fail('畫面卡住時，打 quit 之後伺服器沒有結束')
+        self.assertEqual(proc.returncode, 0)
         with open(os.path.join(folder, 'data', 'menu.json'), encoding='utf-8') as f:
             self.assertIn('測試菜79', f.read())                 # 資料都存好了
         logs = os.path.join(folder, 'logs')
-        text = ''.join(open(os.path.join(logs, n), encoding='utf-8').read() for n in os.listdir(logs))
+        text = ''
+        for name in os.listdir(logs):
+            with open(os.path.join(logs, name), encoding='utf-8') as f:
+                text += f.read()
         self.assertIn('測試菜79', text)                         # 紀錄檔也完整
 
 
@@ -196,11 +217,12 @@ class TestQuickEdit(unittest.TestCase):
     """Windows 命令視窗：伺服器啟動時關掉「快速編輯（選取）模式」。"""
 
     def test_mode_bits(self):
-        mode = 0x01F7                        # 一般命令視窗的設定（含快速編輯 0x0040）
+        mode = 0x01F7                        # 一般命令視窗的設定（含快速編輯 0x0040、滑鼠輸入 0x0010）
         new = server.without_quick_edit(mode)
         self.assertEqual(new & 0x0040, 0)    # 關掉快速編輯
+        self.assertEqual(new & 0x0010, 0)    # 也關掉滑鼠輸入：滾輪才能照常捲動視窗
         self.assertEqual(new & 0x0080, 0x0080)   # 要設定這個旗標，Windows 才會套用
-        self.assertEqual(new | 0x0040, mode | 0x0080)   # 其他設定不變
+        self.assertEqual(new | 0x0050, mode | 0x0080)   # 其他設定不變
 
     def test_safe_to_call_and_restore(self):
         restore, changed = server.disable_quick_edit()

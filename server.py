@@ -1183,18 +1183,30 @@ class LogWriter(threading.Thread):
                 return
             self.handler.handle(record)
 
-    def stop(self, timeout):
-        """把排隊中的紀錄寫完再結束；寫不出去（畫面卡住）的話，最多等 timeout 秒。
-        回傳有沒有寫完。"""
+    def stop(self, timeout, longest=30):
+        """把排隊中的紀錄寫完再結束。回傳有沒有寫完。
+
+        畫面還在慢慢印就繼續等；超過 timeout 秒都沒有進度（畫面卡住）才放棄，
+        而且總共最多等 longest 秒。
+        """
+        give_up_at = time.monotonic() + longest
         try:
             self.log_queue.put(None, timeout=timeout)
         except queue.Full:
             return False
-        self.join(timeout)
+        left, last_progress = self.log_queue.qsize(), time.monotonic()
+        while self.is_alive():
+            self.join(0.1)
+            now = time.monotonic()
+            if self.log_queue.qsize() < left:
+                left, last_progress = self.log_queue.qsize(), now
+            if now - last_progress > timeout or now > give_up_at:
+                break
         return not self.is_alive()
 
 
 _log_pipes = []      # setup_logging() 建立的 (logger, 排隊處理器, 寫紀錄的執行緒)
+_log_writers = []    # 所有啟動過的寫紀錄執行緒（結束程式前檢查有沒有卡住的）
 _log_stuck = False   # 結束時有沒有紀錄卡住寫不完（例如畫面卡住）
 
 
@@ -1216,6 +1228,7 @@ def setup_logging(screen=None, log_dir=LOG_DIR, queue_size=LOG_QUEUE_SIZE, logge
         log_queue = queue.Queue(maxsize=queue_size)
         writer = LogWriter(log_queue, target)
         writer.start()
+        _log_writers.append(writer)
         queue_handler = DroppingQueueHandler(log_queue)
         logger.addHandler(queue_handler)
         _log_pipes.append((logger, queue_handler, writer))
@@ -1239,13 +1252,15 @@ def stop_logging(timeout=2):
     return all_done
 
 
+ENABLE_MOUSE_INPUT = 0x0010        # 滑鼠動作交給程式（不關的話，滾輪會捲不動視窗）
 ENABLE_QUICK_EDIT_MODE = 0x0040     # Windows 命令視窗的「快速編輯」：滑鼠一點就進入選取模式
 ENABLE_EXTENDED_FLAGS = 0x0080      # 要一起設定這個，Windows 才會套用上面那個設定
 
 
 def without_quick_edit(mode):
-    """把命令視窗的設定值改成「關掉快速編輯」，其他設定不變。"""
-    return (mode | ENABLE_EXTENDED_FLAGS) & ~ENABLE_QUICK_EDIT_MODE
+    """把命令視窗的設定值改成「關掉快速編輯和滑鼠輸入」，其他設定不變。
+    兩個都關，滑鼠就只用來捲動視窗，不會選取文字，也不會把滑鼠動作送給伺服器。"""
+    return (mode | ENABLE_EXTENDED_FLAGS) & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT)
 
 
 def disable_quick_edit():
@@ -1324,10 +1339,15 @@ def main():
             os._exit(1)
         return 0
     finally:
-        stop_logging()             # 把排隊中的紀錄寫完再結束
-        if restore_console is not None:
-            restore_console()
-        data_lock.close()          # 最後才放開資料夾鎖
+        # 每一步都包在 try/finally 裡：就算中途又按了 Ctrl+C，後面的步驟也照樣做
+        try:
+            stop_logging()         # 把排隊中的紀錄寫完再結束
+        finally:
+            try:
+                if restore_console is not None:
+                    restore_console()
+            finally:
+                data_lock.close()  # 最後才放開資料夾鎖
 
 
 def run_server(server, listener, switch, console_class):
@@ -1359,9 +1379,12 @@ def run_server(server, listener, switch, console_class):
 
 
 if __name__ == '__main__':
-    exit_code = main()
-    if _log_stuck:
-        # 畫面卡住、還有紀錄印不出來：訂單和紀錄檔都已經存好了，直接結束，
-        # 不然 Python 結束前會一直等畫面（就是「打 quit 卻關不掉」）
-        os._exit(exit_code)
+    exit_code = 1
+    try:
+        exit_code = main()
+    finally:
+        # 畫面卡住、還有紀錄印不出來（包括收尾時又被 Ctrl+C 打斷）：訂單和紀錄檔都已經存好了，
+        # 直接結束，不然 Python 結束前會一直等畫面（就是「打 quit 卻關不掉」）
+        if _log_stuck or any(writer.is_alive() for writer in _log_writers):
+            os._exit(exit_code)
     sys.exit(exit_code)
