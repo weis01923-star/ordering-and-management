@@ -165,7 +165,7 @@ class TestOneLineOrder(ServerTestCase):
 
 
 class TestRejectionsAreLogged(ServerTestCase):
-    """被擋下的操作，server.log 要記下原因（不能只記「要求 PAY」）。"""
+    """被擋下的操作，紀錄檔要記下原因（不能只記「要求 PAY」）。"""
 
     def test_reason_is_logged(self):
         order_id = self.place_order()

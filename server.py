@@ -15,7 +15,6 @@ import copy
 import hmac
 import json
 import logging
-import logging.handlers
 import os
 import signal
 import socket
@@ -32,7 +31,7 @@ from storage import load_json, lock_data_dir, save_json
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, 'data')
-LOG_FILE = os.path.join(BASE_DIR, 'server.log')
+LOG_DIR = os.path.join(BASE_DIR, 'logs')      # 紀錄檔每天一個：logs/server-2026-12-24.log
 
 # ---------- 防護設定（應用層） ----------
 MAX_CONNECTIONS = 100          # 整台伺服器最多同時幾條連線
@@ -45,7 +44,7 @@ STRIKE_WINDOW = 10             # 超速次數只算最近幾秒內的，偶爾�
 SEND_TIMEOUT = 10              # 回覆對方時最多等幾秒（對方一直不收就放棄這條連線）
 MAX_LOGIN_FAILURES = 5         # 同一台電腦、同一個角色，密碼連續錯幾次就封鎖
 LOGIN_LOCK_SECONDS = 60        # 封鎖幾秒
-LOG_MAX_BYTES = 1024 * 1024    # server.log 超過 1 MB 就換新檔（保留 3 份舊的）
+LOG_MAX_BYTES_PER_DAY = 10 * 1024 * 1024   # 每天的紀錄檔最多 10 MB，被攻擊時才不會塞爆硬碟
 IDLE_POLL = 0.5                # 等訊息的連線每幾秒醒來一次，看看要不要關閉、有沒有被踢
 MAX_PRICE = 99999              # 菜品價格上限
 TIME_FORMAT = '%Y-%m-%d %H:%M:%S'   # 訂單裡的時間格式
@@ -1052,16 +1051,80 @@ class ScreenSwitch(logging.Filter):
         return self.enabled
 
 
+class DailyFileHandler(logging.Handler):
+    """把紀錄寫進每天一個的檔案：logs/server-2026-12-24.log。
+
+    - 以每一筆紀錄發生的時間為準，過了半夜 12 點，下一筆就寫進新的一天的檔案
+    - 同一天重開伺服器，接在原本的檔案後面寫，不會蓋掉
+    - 每天最多寫 max_bytes：超過就在檔案裡留一行說明，當天後面的只顯示在畫面上，
+      避免有人一直送請求、讓紀錄檔把硬碟塞爆（隔天恢復）
+    - 舊的檔案全部保留，不會自動刪除
+    logging 在呼叫 emit() 時已經幫忙上鎖，多條執行緒同時寫紀錄也不會互相干擾。
+    """
+
+    def __init__(self, folder, max_bytes):
+        super().__init__()
+        self.folder = folder
+        self.max_bytes = max_bytes
+        self.stream = None
+        self.day = None
+        os.makedirs(folder, exist_ok=True)
+        # 啟動時就開好今天的檔案：開不了要馬上知道（main() 會顯示錯誤並停止）
+        self._open(time.strftime('%Y-%m-%d'))
+
+    def path_for(self, day):
+        return os.path.join(self.folder, 'server-{}.log'.format(day))
+
+    def _open(self, day):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+        path = self.path_for(day)
+        self.stream = open(path, 'a', encoding='utf-8')
+        self.day = day
+        self.size = os.path.getsize(path)
+        self.full = self.size >= self.max_bytes
+
+    def emit(self, record):
+        try:
+            day = time.strftime('%Y-%m-%d', time.localtime(record.created))
+            if day != self.day:
+                self._open(day)
+            if self.full:
+                return
+            text = self.format(record) + '\n'
+            size = len(text.encode('utf-8'))
+            if self.size + size > self.max_bytes:
+                text = ('（今天的紀錄已經超過 {} MB 上限，之後的紀錄只顯示在畫面上；'
+                        '明天會開新的檔案）\n').format(self.max_bytes // (1024 * 1024))
+                size = len(text.encode('utf-8'))
+                self.full = True
+            self.stream.write(text)
+            self.stream.flush()
+            self.size += size
+        except Exception:
+            self.handleError(record)
+
+    def close(self):
+        self.acquire()
+        try:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+        finally:
+            self.release()
+        super().close()
+
+
 def setup_logging():
-    """log 同時印在畫面上，也存到 server.log。回傳控制畫面輸出的開關。"""
+    """log 同時印在畫面上，也存到每天一個的紀錄檔（logs/ 資料夾）。回傳控制畫面輸出的開關。"""
     switch = ScreenSwitch()
     screen = logging.StreamHandler()
     screen.addFilter(switch)
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s [%(levelname)s] %(message)s',
-        handlers=[screen, logging.handlers.RotatingFileHandler(
-            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=3, encoding='utf-8')],
+        handlers=[screen, DailyFileHandler(LOG_DIR, LOG_MAX_BYTES_PER_DAY)],
     )
     return switch
 
@@ -1081,7 +1144,7 @@ def main():
         try:
             switch = setup_logging()
         except OSError as e:
-            print('錯誤：無法開啟 log 檔 {}（{}）'.format(LOG_FILE, e), file=sys.stderr)
+            print('錯誤：無法開啟 log 檔（紀錄檔資料夾 {}）：{}'.format(LOG_DIR, e), file=sys.stderr)
             return 1
         try:
             server = OrderServer()

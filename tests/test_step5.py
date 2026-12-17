@@ -154,8 +154,13 @@ class TestServerProgram(unittest.TestCase):
         self.assertIn('伺服器關閉', output)
         with open(os.path.join(self.tmp, 'data', 'menu.json'), encoding='utf-8') as f:
             self.assertEqual(json.load(f)['dishes'][-1]['name'], '滷肉飯')
-        with open(os.path.join(self.tmp, 'server.log'), encoding='utf-8') as f:
-            self.assertIn('伺服器新增菜品 #6 滷肉飯 35 元', f.read())
+        # 紀錄檔每天一個（logs/server-日期.log）；全部讀出來，跨過半夜也不會漏
+        import glob
+        text = ''
+        for path in glob.glob(os.path.join(self.tmp, 'logs', 'server-*.log')):
+            with open(path, encoding='utf-8') as f:
+                text += f.read()
+        self.assertIn('伺服器新增菜品 #6 滷肉飯 35 元', text)
 
     def start_background_server(self, folder):
         """在背景開一個伺服器（埠號由作業系統挑），回傳它實際使用的埠號。"""
@@ -210,14 +215,15 @@ class TestServerProgram(unittest.TestCase):
         other = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, other, True)
         shutil.copytree(self.tmp, os.path.join(other, 'copy'),
-                        ignore=shutil.ignore_patterns('server.lock', 'server.log*', '*.tmp'))
+                        ignore=shutil.ignore_patterns('server.lock', 'logs', '*.tmp'))
         output, code = self.run_server_in(os.path.join(other, 'copy'), port)
         self.assertIn('無法在', output)
         self.assertNotIn('伺服器啟動', output)
         self.assertEqual(code, 1)
 
     def test_log_file_that_cannot_be_opened(self):
-        os.mkdir(os.path.join(self.tmp, 'server.log'))     # 故意讓 log 檔開不了
+        with open(os.path.join(self.tmp, 'logs'), 'w') as f:   # 故意讓紀錄檔資料夾開不了
+            f.write('這是檔案，不是資料夾')
         output, code = self.run_server_in(self.tmp, 0)
         self.assertIn('無法開啟 log 檔', output)
         self.assertNotIn('Traceback', output)
