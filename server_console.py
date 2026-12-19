@@ -2,7 +2,7 @@
 伺服器主控台：伺服器開著的時候，直接在伺服器視窗打指令管理。
 
 伺服器同時會一直印出 log；如果 log 一直跳、不好打字，先輸入 pause 暫停顯示
-（紀錄檔照常記錄），打完再輸入 resume 恢復。
+（紀錄檔照常記錄，今天的紀錄檔已滿 10 MB 時除外），打完再輸入 resume 恢復。
 """
 
 from client_base import format_table
